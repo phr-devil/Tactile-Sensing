@@ -1,0 +1,55 @@
+{
+ "split": "configs/split_official.json",
+ "cache": "data/slp_cache.npz",
+ "weights": "runs",
+ "knn_grid": {
+  "k": [
+   40,
+   80,
+   120
+  ],
+  "tau": [
+   0.02,
+   0.05,
+   0.1
+  ],
+  "selection_split": "val",
+  "selection_metric": "mpjpe_visible",
+  "note": "k/tau are chosen on the validation split by visible-joint frame-macro MPJPE, the criterion frozen before the test split was scored. The same grid scored by all-joint MPJPE would pick k=120 (val 7.42 vs 7.66 at k=80). On test the two settings differ by 0.20 PCKh points without TTA (0.7774 at k=80, 0.7794 at k=120); the archived table keeps k=80 because that is what the frozen predictions were produced with."
+ },
+ "jlc": {
+  "k": 80,
+  "tau": 0.05,
+  "crop": 64,
+  "joints": [
+   6,
+   11,
+   0,
+   5
+  ],
+  "base": [
+   "f1",
+   "d2",
+   "e3"
+  ]
+ },
+ "tta": {
+  "enabled": true,
+  "decision_split": "val",
+  "min_gain_pp": 0.2,
+  "mirror_raw_x": 83,
+  "mirror_feature_x": 82
+ },
+ "bootstrap": {
+  "n": 4000,
+  "seed": 11
+ },
+ "report": {
+  "conditions": {
+   "uncovered": "cover == 0 only (protocol of the reference baseline)",
+   "all": "cover 0/1/2 pooled (sensitivity)"
+  },
+  "mpjpe": "all 14 joints, frame-macro",
+  "pckh": "0.5 * ||head - thorax||, per-frame, low-visibility joints not excluded"
+ }
+}

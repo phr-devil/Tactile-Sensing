@@ -1,0 +1,6 @@
+# Tested on Python 3.9.11 with numpy 1.26.4, scipy 1.13.1, torch 2.8.0 (CPU)
+# and with torch 2.0.1 + CUDA 11.7 (RTX 4080). A GPU is needed for training only.
+numpy>=1.22,<2.0
+scipy>=1.9
+torch>=2.0
+pytest>=7.0

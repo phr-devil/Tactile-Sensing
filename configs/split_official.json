@@ -1,0 +1,16 @@
+{
+ "name": "official_v1",
+ "description": "SLP protocol of the reference baseline: the first 90 subjects are used for training, the last 12 are the official test set. Of the 90 training subjects every fifth one is held out as a validation set for hyper-parameter choices.",
+ "source": "first-90 / last-12 rule stated in the reference paper; materialised here as subject ids",
+ "train": [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24, 26, 27, 28, 29, 31, 32, 33, 34, 36, 37, 38, 39, 41, 42, 43, 44, 46, 47, 48, 49, 51, 52, 53, 54, 56, 57, 58, 59, 61, 62, 63, 64, 66, 67, 68, 69, 71, 72, 73, 74, 76, 77, 78, 79, 81, 82, 83, 84, 86, 87, 88, 89],
+ "val": [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90],
+ "test": [91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102],
+ "notes": {
+  "n_subjects": {
+   "train": 72,
+   "val": 18,
+   "test": 12
+  },
+  "frames_per_subject": 135
+ }
+}

@@ -1,0 +1,69 @@
+{
+ "epochs_encoder": 160,
+ "epochs_jlc": 60,
+ "lr": 0.0012,
+ "weight_decay": 0.001,
+ "clip": 5.0,
+ "onecycle_pct_start": 0.25,
+ "seeds": [
+  0,
+  1
+ ],
+ "arms": {
+  "f1": {
+   "rel": false,
+   "aug": "shift",
+   "batch": 256,
+   "objective": "ranking (batch NCE on z and per-joint e)"
+  },
+  "d2": {
+   "rel": true,
+   "aug": "shift",
+   "batch": 256,
+   "objective": "ranking + bone-displacement branch + limb attention term"
+  },
+  "e3": {
+   "rel": true,
+   "aug": "shift",
+   "batch": 128,
+   "objective": "same as d2, batch 128"
+  },
+  "r1n": {
+   "rel": false,
+   "aug": "noshift",
+   "batch": 256,
+   "objective": "ranking, flip-only augmentation (2x2 control)"
+  },
+  "m2": {
+   "rel": false,
+   "aug": "noshift",
+   "batch": 256,
+   "objective": "soft-argmax + 0.5*linear(e) + 0.25*linear(z)"
+  },
+  "jlc": {
+   "epochs": 60,
+   "lr": 0.002,
+   "weight_decay": 0.0001,
+   "batch": 128,
+   "crop": 64,
+   "jitter": 1.5,
+   "k": 80,
+   "tau": 0.05,
+   "joints": [
+    6,
+    11,
+    0,
+    5
+   ],
+   "base": [
+    "f1",
+    "d2",
+    "e3"
+   ],
+   "seeds": [
+    0,
+    1
+   ]
+  }
+ }
+}

@@ -1,0 +1,15 @@
+{
+ "name": "dev_v1",
+ "description": "Internal 60/21/21 subject split used for mechanism experiments (2x2 read-out matrix, flip-TTA mapping audit). Every fifth subject is test, the next one validation.",
+ "source": "rule: (subject_id - 1) % 5 == 0 -> test, == 1 -> val",
+ "train": [3, 4, 5, 8, 9, 10, 13, 14, 15, 18, 19, 20, 23, 24, 25, 28, 29, 30, 33, 34, 35, 38, 39, 40, 43, 44, 45, 48, 49, 50, 53, 54, 55, 58, 59, 60, 63, 64, 65, 68, 69, 70, 73, 74, 75, 78, 79, 80, 83, 84, 85, 88, 89, 90, 93, 94, 95, 98, 99, 100],
+ "val": [2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57, 62, 67, 72, 77, 82, 87, 92, 97, 102],
+ "test": [1, 6, 11, 16, 21, 26, 31, 36, 41, 46, 51, 56, 61, 66, 71, 76, 81, 86, 91, 96, 101],
+ "notes": {
+  "n_subjects": {
+   "train": 60,
+   "val": 21,
+   "test": 21
+  }
+ }
+}
