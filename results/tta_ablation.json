@@ -9,6 +9,11 @@
   "11_mirror_relabel",
   "query_perm"
  ],
+ "knn_selection": {
+  "k": 80,
+  "tau": 0.05,
+  "val_mpjpe_visible": 6.9716
+ },
  "mpjpe_by_mapping": {
   "F1_kNN": {
    "val": {

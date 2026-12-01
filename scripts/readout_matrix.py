@@ -25,9 +25,16 @@ This experiment runs on the internal 60/21/21 split, because the R1n encoder was
 never retrained on the official split. It is reported separately from the main
 table and the two must not be pooled.
 
+Reading the interaction: it is large (+89.8 points) because one cell is close to
+the floor. Ranking never supervises the attention map, so ``argmax`` decoding of
+an R1n encoder is very nearly a constant prediction; the matrix therefore shows
+that a mismatched read-out is *unusable*, not that it is mildly worse. A
+constant-pose reference computed on the same split is printed alongside, so the
+floor is explicit rather than implied.
+
 Usage
 -----
-    python scripts/readout_matrix.py --weights runs_r39 --out results/readout_matrix.json
+    python scripts/readout_matrix.py --weights runs_dev --out results/readout_matrix.json
 """
 from __future__ import annotations
 
@@ -40,10 +47,11 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from models.retrieval import joint_embeddings, knn_decode            # noqa: E402
+from models.retrieval import joint_embeddings, knn_decode             # noqa: E402
 from models.heatmap import centroids, decode_centroids               # noqa: E402
 from models.metrics import pck_hits, bootstrap_ci, joint_errors     # noqa: E402
-from common import prepare, load_encoder, load_soft_argmax           # noqa: E402
+from common import (prepare, resolve, rel_to_repo, load_encoder,  # noqa: E402
+                    load_soft_argmax)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENCODERS = ("r1n", "m2")
@@ -59,13 +67,14 @@ def main():
                                                  "readout_matrix_reproduced.json"))
     a = ap.parse_args()
 
-    data, idx, xt = prepare(a.split, a.cache)
+    weights = resolve(a.weights)
+    data, idx, xt = prepare(resolve(a.split), a.cache)
     tr, va, te = idx["train"], idx["val"], idx["test"]
     J, Jf, V, sid = data["J"], data["J_full"], data["V"], data["sid"]
     sel_v, sel_t = data["cov"][va] == 0, data["cov"][te] == 0
 
-    nets = {e: {s: (load_encoder(a.weights, e, s) if e == "r1n"
-                    else load_soft_argmax(a.weights, s)) for s in (0, 1)} for e in ENCODERS}
+    nets = {e: {s: (load_encoder(weights, e, s) if e == "r1n"
+                    else load_soft_argmax(weights, s)) for s in (0, 1)} for e in ENCODERS}
     lib = {e: [joint_embeddings(n, xt, tr) for n in nets[e].values()] for e in ENCODERS}
     qv = {e: [joint_embeddings(n, xt, va) for n in nets[e].values()] for e in ENCODERS}
     qt = {e: [joint_embeddings(n, xt, te) for n in nets[e].values()] for e in ENCODERS}
@@ -77,6 +86,9 @@ def main():
 
     cells, hits = {}, {}
     for e in ENCODERS:
+        # the 2x2 keeps its own selection criterion (all-joint MPJPE), the one
+        # the frozen numbers were produced with; see configs/eval.json for why
+        # the main table uses the visible-joint criterion instead
         best = None
         for k in (40, 80, 120):
             for tau in (0.02, 0.05, 0.1):
@@ -96,6 +108,11 @@ def main():
                                   "k": None, "tau": None}
         hits["%s|argmax" % e] = hit
 
+    # Floor: the same metric applied to a constant prediction, the per-joint mean
+    # training pose. Nothing below this line is a usable measurement of pose.
+    const = np.repeat(Jf[tr].mean(0)[None], len(te), 0)
+    floor_pck, floor_mpjpe, _ = stats(const, te, sel_t)
+
     subs = np.unique(sid[te][sel_t])
     mask = sel_t
     per_s = {c: {int(s): float(h[(sid[te][mask] == s)].mean())
@@ -113,15 +130,23 @@ def main():
                    "kNN_minus_argmax_mpjpe": round(k_["mpjpe"] - g_["mpjpe"], 3),
                    "native_readout": "kNN" if k_["pck"] > g_["pck"] else "argmax"}
 
-    res = {"split": os.path.basename(a.split), "weights": a.weights,
+    res = {"split": os.path.basename(a.split), "weights": rel_to_repo(weights),
            "n_test_frames_uncovered": int(sel_t.sum()),
            "n_test_subjects": int(len(subs)),
            "cells": cells,
+           "constant_pose_floor": {"pck": round(floor_pck, 4),
+                                   "mpjpe": round(floor_mpjpe, 4),
+                                   "definition": "per-joint mean training pose, same "
+                                                 "metric and split; no model involved"},
            "interaction": {"I_pp": round(mean * 100, 2),
                            "ci95_pp": [round(c * 100, 2) for c in ci],
                            "n_positive": int((dif > 0).sum()), "n": int(len(dif)),
                            "definition": "target x read-out interaction; larger means a "
-                                         "stronger penalty for mismatching them"},
+                                         "stronger penalty for mismatching them",
+                           "interpretation": "the magnitude is set by the argmax cells, "
+                                             "which sit at or below the constant-pose floor; "
+                                             "read it as 'a mismatched read-out is unusable', "
+                                             "not as a calibrated effect size"},
            "within_encoder_drop": drop,
            "per_subject": {c: {str(s): round(v, 4) for s, v in d.items()}
                            for c, d in per_s.items()}}
@@ -131,6 +156,8 @@ def main():
     print("== 2x2 (dev split, uncovered test) ==")
     for k, v in cells.items():
         print("  %-12s PCKh %.4f  MPJPE %.3f" % (k, v["pck"], v["mpjpe"]))
+    print("  %-12s PCKh %.4f  MPJPE %.3f  (constant-pose floor)"
+          % ("floor", floor_pck, floor_mpjpe))
     print("  interaction I = %+.2f pp  CI[%+.2f, %+.2f]  %d/%d"
           % (res["interaction"]["I_pp"], res["interaction"]["ci95_pp"][0],
              res["interaction"]["ci95_pp"][1], res["interaction"]["n_positive"],

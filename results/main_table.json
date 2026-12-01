@@ -5,6 +5,10 @@
   "cache": "slp_cache.npz",
   "tta": true
  },
+ "selected": {
+  "val": "val_tta",
+  "test": "test_tta"
+ },
  "counts": {
   "n_frames": 13770,
   "n_subjects": 102,
@@ -127,16 +131,17 @@
  },
  "knn_selection": {
   "k": 80,
-  "tau": [
-   0.02,
-   0.05,
-   0.1
-  ],
+  "tau": 0.05,
   "val_mpjpe_visible": 6.9716,
-  "grid": [
+  "grid_k": [
    40,
    80,
    120
+  ],
+  "grid_tau": [
+   0.02,
+   0.05,
+   0.1
   ]
  },
  "table": {
@@ -463,15 +468,100 @@
  },
  "timing": {
   "device": "cuda",
-  "note": "batch=1, excludes data loading",
-  "encoder_ms_per_frame": 1.379,
-  "retrieval_ms_per_frame": 0.982,
-  "localnet_ms_per_frame": 0.621,
-  "end_to_end_ms": {
-   "M2_argmax": 1.379,
-   "F1_kNN": 2.361,
-   "JLC": 9.879
-  }
+  "n_frames": 32,
+  "repeat": 3,
+  "note": "per frame; cache loading excluded; device synchronised; 'streaming' = one frame per call, 'batched' = all frames in one call; values are median[min,max] over the repeats",
+  "measured_ms_per_frame": {
+   "M2_argmax": {
+    "streaming_tta_off": {
+     "median": 2.77,
+     "min": 2.749,
+     "max": 2.81
+    },
+    "streaming_tta_on": {
+     "median": 5.683,
+     "min": 5.526,
+     "max": 5.732
+    },
+    "batched_tta_off": {
+     "median": 0.08,
+     "min": 0.074,
+     "max": 0.104
+    },
+    "batched_tta_on": {
+     "median": 0.162,
+     "min": 0.155,
+     "max": 0.179
+    }
+   },
+   "F1_kNN": {
+    "streaming_tta_off": {
+     "median": 9.447,
+     "min": 9.146,
+     "max": 9.55
+    },
+    "streaming_tta_on": {
+     "median": 18.189,
+     "min": 18.04,
+     "max": 18.217
+    },
+    "batched_tta_off": {
+     "median": 0.747,
+     "min": 0.743,
+     "max": 0.78
+    },
+    "batched_tta_on": {
+     "median": 1.57,
+     "min": 1.558,
+     "max": 1.667
+    }
+   },
+   "JLC": {
+    "streaming_tta_off": {
+     "median": 40.038,
+     "min": 40.0,
+     "max": 40.3
+    },
+    "streaming_tta_on": {
+     "median": 81.217,
+     "min": 80.685,
+     "max": 81.743
+    },
+    "batched_tta_off": {
+     "median": 4.096,
+     "min": 3.926,
+     "max": 5.236
+    },
+    "batched_tta_on": {
+     "median": 8.108,
+     "min": 7.834,
+     "max": 8.498
+    }
+   }
+  },
+  "components_ms_per_frame": {
+   "encoder_one_seed": {
+    "median": 1.151,
+    "min": 1.15,
+    "max": 1.264
+   },
+   "encoder_plus_retrieval_one_seed": {
+    "median": 5.845,
+    "min": 5.696,
+    "max": 5.861
+   },
+   "local_net_one_seed": {
+    "median": 3.302,
+    "min": 3.252,
+    "max": 3.317
+   }
+  },
+  "estimated_ms_per_frame": {
+   "M2_argmax": 1.151,
+   "F1_kNN": 5.845,
+   "JLC": 14.902
+  },
+  "estimated_note": "streaming, encoder + one retrieval pass + one local net, single seed, no TTA and no x6 retrieval; this is the coarser decomposition used by earlier versions and is *not* the reported latency"
  },
- "wall_s": 70.9
+ "wall_s": 67.4
 }

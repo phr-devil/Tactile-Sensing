@@ -79,3 +79,43 @@ def test_no_flip_leaves_labels_alone():
 def test_permutation_is_an_involution():
     assert sorted(PERM) == list(range(NJ))
     assert [PERM[p] for p in PERM] == list(range(NJ))
+
+
+def test_rank_nce_ignores_masked_pairs():
+    """Only pairs flagged in ``ok`` may influence the loss.
+
+    The ranking objective never sees absolute position; the pair *set* is the
+    supervision, so a pair excluded by the co-visibility mask must not change
+    the value even if its distance is modified.
+    """
+    from models.encoder import rank_nce
+
+    torch.manual_seed(0)
+    emb = torch.nn.functional.normalize(torch.randn(8, 16), dim=-1)
+    dist = torch.rand(8, 8) + torch.eye(8)
+    ok = torch.zeros(8, 8, dtype=torch.bool)
+    ok[0, 1] = ok[1, 0] = ok[2, 3] = ok[3, 2] = True
+    ok[4:, 5:] = True
+    base = rank_nce(emb, dist, ok.clone(), tau=0.07, q=0.5)
+    changed = dist.clone()
+    changed[0, 2] = changed[2, 0] = 0.0          # a masked-out pair
+    assert torch.allclose(base, rank_nce(emb, changed, ok.clone(), tau=0.07, q=0.5))
+
+
+def test_joint_distance_is_not_visibility_masked():
+    """Documents a property of the training target rather than a bug.
+
+    ``joint_distance`` measures all 14 joints, and ``J`` stores invisible joints
+    at the origin, so two frames whose invisible joints are both zero are pulled
+    together by that coordinate even though neither is observed. The mask only
+    selects which *pairs* enter the loss (``ok``); it does not change the
+    distance. This is the behaviour the published weights were trained with.
+    """
+    from models.encoder import joint_distance
+
+    j = torch.zeros(2, NJ, 2)
+    j[0, 0] = torch.tensor([10.0, 4.0])
+    j[1, 0] = torch.tensor([13.0, 8.0])
+    d = joint_distance(j)                        # (2, 2, NJ)
+    assert d[0, 1, 0] == pytest.approx(5.0)      # observed joint: real distance
+    assert d[0, 1, 6] == pytest.approx(0.0)      # both invisible -> zero, not NaN

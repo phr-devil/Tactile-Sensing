@@ -29,6 +29,11 @@
    "tau": null
   }
  },
+ "constant_pose_floor": {
+  "pck": 0.2293,
+  "mpjpe": 20.3468,
+  "definition": "per-joint mean training pose, same metric and split; no model involved"
+ },
  "interaction": {
   "I_pp": 89.77,
   "ci95_pp": [
@@ -37,7 +42,8 @@
   ],
   "n_positive": 21,
   "n": 21,
-  "definition": "target x read-out interaction; larger means a stronger penalty for mismatching them"
+  "definition": "target x read-out interaction; larger means a stronger penalty for mismatching them",
+  "interpretation": "the magnitude is set by the argmax cells, which sit at or below the constant-pose floor; read it as 'a mismatched read-out is unusable', not as a calibrated effect size"
  },
  "within_encoder_drop": {
   "r1n": {

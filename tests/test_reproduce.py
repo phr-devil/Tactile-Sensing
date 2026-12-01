@@ -16,8 +16,10 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from models.metrics import evaluate, pck_hits, per_subject, paired_bootstrap  # noqa: E402
+from common import check_pred_alignment                              # noqa: E402
 
 PRED = os.environ.get("TACTILE_PRED", os.path.join(ROOT, "runs", "pred.npz"))
 REF = os.path.join(ROOT, "results", "main_table.json")
@@ -34,7 +36,9 @@ def loaded():
                                                       "split_official.json")))
     with open(REF, encoding="utf-8") as f:
         ref = json.load(f)
-    return np.load(PRED), data, idx, ref
+    z = np.load(PRED)
+    check_pred_alignment(z, idx, data)
+    return z, data, idx, ref
 
 
 def test_table_matches(loaded):

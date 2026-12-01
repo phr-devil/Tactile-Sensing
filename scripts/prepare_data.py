@@ -42,6 +42,30 @@ R, C = 192, 84
 COVERS = ("uncover", "cover1", "cover2")
 
 
+def frame_order(names, n):
+    """Pick the first ``n`` pressure files in lexicographic order, and prove they
+    are also in numeric order.
+
+    The cache layout is (subject, cover, frame) and training/evaluation rely on
+    ``frm`` being 0..n-1 in sequence order. ``sorted()`` alone is silently wrong
+    for unpadded names ("10" < "9"), which would permute every sequence without
+    any error surfacing downstream. Refuse instead of guessing.
+    """
+    sel = names[:n]
+    keys = []
+    for f in sel:
+        stem = os.path.splitext(f)[0]
+        digits = "".join(ch for ch in stem if ch.isdigit())
+        if not digits:
+            raise RuntimeError("cannot read a frame index from %r" % f)
+        keys.append(int(digits))
+    if keys != sorted(keys) or len(set(keys)) != len(keys):
+        raise RuntimeError("pressure files under %s are not in numeric order when "
+                           "sorted lexicographically; the frame index would be "
+                           "permuted" % os.path.dirname(sel[0]))
+    return sel
+
+
 def one_subject(root, site, sid):
     base = os.path.join(root, site, sid)
     T = np.load(os.path.join(base, "align_PTr_RGB.npy"))
@@ -69,8 +93,7 @@ def one_subject(root, site, sid):
     ps, covs, frs = [], [], []
     for ci, cover in enumerate(COVERS):
         d = os.path.join(base, "PMarray", cover)
-        frames = sorted(os.listdir(d))[:n]
-        for fi, f in enumerate(frames):
+        for fi, f in enumerate(frame_order(sorted(os.listdir(d)), n)):
             ps.append(np.load(os.path.join(d, f)).astype(np.uint8))
             covs.append(ci)
             frs.append(fi)
@@ -91,6 +114,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
 
     P, J, JF, V, S, Cv, F, St = [], [], [], [], [], [], [], []
+    skipped = []
     for site, tag in [(s.strip(), i) for i, s in enumerate(a.sites.split(","))]:
         root = os.path.join(a.slp_root, site)
         if not os.path.isdir(root):
@@ -107,6 +131,7 @@ def main():
                 p, j, jf, v, cv, fr = one_subject(a.slp_root, site, sid)
             except Exception as exc:                      # noqa: BLE001
                 print("SKIP %s/%s: %s" % (site, sid, exc), flush=True)
+                skipped.append("%s/%s: %s" % (site, sid, exc))
                 continue
             P.append(p); J.append(j); JF.append(jf); V.append(v)
             Cv.append(cv); F.append(fr)
@@ -129,6 +154,7 @@ def main():
         "subjects_dana": int(len(np.unique(out["sid"][out["site"] == 0]))),
         "subjects_sim": int(len(np.unique(out["sid"][out["site"] == 1]))),
         "frames_per_subject_per_cover": 45,
+        "skipped": skipped,
         "zero_frac": float((out["P"] == 0).mean()),
         "vis_frac": float(out["V"].mean()),
         "joint_range_col": [float(np.nanmin(out["J"][..., 0])), float(np.nanmax(out["J"][..., 0]))],

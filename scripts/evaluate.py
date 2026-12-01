@@ -13,8 +13,8 @@ take part in any choice.
 
 Usage
 -----
-    python scripts/evaluate.py --weights runs --out results/reproduced.json
-    python scripts/evaluate.py --timing            # also measure latency
+    python scripts/evaluate.py --out results/main_table.json
+    python scripts/evaluate.py --pred-out runs/pred.npz --timing
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models.data import default_cache, describe                        # noqa: E402
 from models.encoder import NJ                                           # noqa: E402
-from models.retrieval import joint_embeddings, knn_decode               # noqa: E402
+from models.retrieval import joint_embeddings, knn_decode, select_knn  # noqa: E402
 from models.heatmap import centroids, decode_centroids                  # noqa: E402
 from models.jlc import refine                                           # noqa: E402
 from models.tta import flip_tta, MIRROR_RAW, MIRROR_FEATURE             # noqa: E402
@@ -42,7 +42,136 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG = os.path.join(HERE, "configs", "eval.json")
 
 from common import (device, load_encoder, load_soft_argmax, load_local,  # noqa: E402
-                    prepare)
+                    prepare, resolve, rel_to_repo)
+
+
+def _time(fn, repeat, warmup=2):
+    """Per-call wall-clock milliseconds, one sample per repeat, device synced."""
+    dev = device()
+    with torch.no_grad():
+        for _ in range(warmup):
+            fn()                                    # allocators, cuDNN, caches
+        if dev == "cuda":
+            torch.cuda.synchronize()
+        samples = []
+        for _ in range(repeat):
+            t = time.perf_counter()
+            fn()
+            if dev == "cuda":
+                torch.cuda.synchronize()
+            samples.append((time.perf_counter() - t) * 1000.0)
+    return samples
+
+
+def _per_frame(fn, frames, repeat, batched):
+    """Per-frame milliseconds as median/min/max over repeats.
+
+    A single timing sample of a sub-millisecond call is not reproducible on a
+    shared machine, so the median is reported together with the spread instead
+    of a bare mean.
+    """
+    if batched:
+        samples = _time(lambda: fn(frames), repeat)
+    else:
+        samples = _time(lambda: [fn(frames[i:i + 1]) for i in range(len(frames))], repeat)
+    per = np.array(samples) / len(frames)
+    return {"median": round(float(np.median(per)), 3),
+            "min": round(float(per.min()), 3),
+            "max": round(float(per.max()), 3)}
+
+
+def measure_timing(xt, te, tr, weights, f1, m2, base_nets, e_lib, b_lib, b_pred,
+                   J, V, pn, ctx, pn_f, ctx_f, joints, crop, K, TAU, jk, jtau,
+                   n_frames=32, repeat=3):
+    """Measure per-frame latency of each arm as it is actually evaluated.
+
+    "End to end" means: frame indices in, coordinates out, with everything the
+    reported numbers use -- both seeds, the six JLC base encoders, and (for the
+    ``tta_on`` column) the mirrored view as well. Cache loading is excluded.
+
+    Two regimes are reported because they answer different questions:
+
+    ``streaming``  one frame at a time, which is how a bedside monitor would run;
+    ``batched``    the same 32 frames in one call, i.e. throughput per frame.
+
+    The ``estimated_*`` block keeps the coarser decomposition that was used
+    before (one encoder, one retrieval pass, one local net, no TTA) so the size
+    of the previous undercount stays visible instead of silently disappearing.
+    """
+    dev = device()
+    frames = te[:n_frames]
+    l0, l1 = load_local(weights, 0), load_local(weights, 1)
+    jl = tuple(joints)
+
+    def m2_pass(xi, flip):
+        return decode_centroids(np.mean([centroids(n, xt, xi, flip=flip)
+                                         for n in m2.values()], 0))
+
+    def f1_pass(xi, flip):
+        q = [joint_embeddings(n, xt, xi, flip=flip) for n in f1.values()]
+        return knn_decode(q, e_lib, J[tr], V[tr], k=K, tau=TAU)
+
+    def jlc_pass(xi, flip):
+        field, context = (pn_f, ctx_f) if flip else (pn, ctx)
+        q = [joint_embeddings(n, xt, xi, flip=flip) for n in base_nets.values()]
+        ctr = knn_decode(q, b_lib, J[tr], V[tr], k=jk, tau=jtau)
+        return np.mean([refine(net, field, context, ctr, xi, joints=jl, c=crop)
+                        for net in (l0, l1)], 0)
+
+    off = {"M2_argmax": lambda xi: m2_pass(xi, False),
+           "F1_kNN": lambda xi: f1_pass(xi, False),
+           "JLC": lambda xi: jlc_pass(xi, False)}
+    on = {"M2_argmax": lambda xi: (m2_pass(xi, False), m2_pass(xi, True)),
+          "F1_kNN": lambda xi: (f1_pass(xi, False), f1_pass(xi, True)),
+          "JLC": lambda xi: (jlc_pass(xi, False), jlc_pass(xi, True))}
+    measured = {}
+    for name in off:
+        measured[name] = {
+            "streaming_tta_off": _per_frame(off[name], frames, repeat, False),
+            "streaming_tta_on": _per_frame(on[name], frames, repeat, False),
+            "batched_tta_off": _per_frame(off[name], frames, repeat, True),
+            "batched_tta_on": _per_frame(on[name], frames, repeat, True),
+        }
+
+    # coarser decomposition, kept for comparison with the earlier report
+    enc_d = _per_frame(lambda xi: f1[0](xt[xi].to(dev)), frames, repeat, False)
+    ret_d = _per_frame(lambda xi: knn_decode([joint_embeddings(f1[0], xt, xi)],
+                                             [e_lib[0]], J[tr], V[tr], k=K, tau=TAU),
+                       frames, repeat, False)
+    loc_d = _per_frame(lambda xi: refine(l0, pn, ctx, b_pred[:len(xi)], xi,
+                                         joints=jl, c=crop), frames, repeat, False)
+    enc, ret, loc = enc_d["median"], ret_d["median"] - enc_d["median"], loc_d["median"]
+    est = {"M2_argmax": enc, "F1_kNN": enc + ret, "JLC": 6 * enc + ret + loc}
+
+    return {
+        "device": dev,
+        "n_frames": int(n_frames), "repeat": int(repeat),
+        "note": "per frame; cache loading excluded; device synchronised; 'streaming' = "
+                "one frame per call, 'batched' = all frames in one call; values are "
+                "median[min,max] over the repeats",
+        "measured_ms_per_frame": measured,
+        "components_ms_per_frame": {"encoder_one_seed": enc_d,
+                                    "encoder_plus_retrieval_one_seed": ret_d,
+                                    "local_net_one_seed": loc_d},
+        "estimated_ms_per_frame": {k: round(v, 3) for k, v in est.items()},
+        "estimated_note": "streaming, encoder + one retrieval pass + one local net, "
+                          "single seed, no TTA and no x6 retrieval; this is the coarser "
+                          "decomposition used by earlier versions and is *not* the "
+                          "reported latency",
+    }
+
+
+def selection_keys(no_tta):
+    """Which table columns the reported statistics use, and which is shown for
+    reference.
+
+    ``--no-tta`` used to change the statistics but not the printed headline, so
+    the table could show TTA numbers under a "TTA off" heading. Both the print
+    and the per-joint / per-subject / paired sections now go through this.
+    """
+    if no_tta:
+        return "val_noTTA", "test_noTTA", "test_tta"
+    return "val_tta", "test_tta", "test_noTTA"
 
 
 def main():
@@ -57,12 +186,13 @@ def main():
     ap.add_argument("--timing", action="store_true", help="measure latency (device dependent)")
     a = ap.parse_args()
 
-    with open(a.config, encoding="utf-8") as f:
+    with open(resolve(a.config), encoding="utf-8") as f:
         cfg = json.load(f)
-    split_path = a.split or cfg["split"]
+    split_path = resolve(a.split or cfg["split"])
     cache = a.cache or default_cache()
-    weights = a.weights or cfg["weights"]
-    out = a.out or os.path.join(HERE, "results", "eval_reproduced.json")
+    weights = resolve(a.weights or cfg["weights"])
+    out = resolve(a.out or os.path.join(HERE, "results", "eval_reproduced.json"))
+    sel_v_key, sel_t_key, other_t_key = selection_keys(a.no_tta)
     t0 = time.time()
 
     data, idx, xt = prepare(split_path, cache)
@@ -70,9 +200,10 @@ def main():
     J, Jf, V, sid, cov = data["J"], data["J_full"], data["V"], data["sid"], data["cov"]
     sel_v, sel_t = cov[va] == 0, cov[te] == 0
 
-    res = {"config": {"split": split_path, "weights": weights,
+    res = {"config": {"split": rel_to_repo(split_path), "weights": rel_to_repo(weights),
                       "cache": os.path.basename(cache),
                       "tta": not a.no_tta},
+           "selected": {"val": sel_v_key, "test": sel_t_key},
            "counts": describe(data, idx),
            "split_subjects": {k: sorted(set(sid[idx[k]].tolist())) for k in ("train", "val", "test")}}
     print("split=%s %s" % (split_path, res["counts"]), flush=True)
@@ -89,21 +220,17 @@ def main():
     e_va = [joint_embeddings(n, xt, va) for n in f1.values()]
     e_te = [joint_embeddings(n, xt, te) for n in f1.values()]
 
-    def val_mpjpe(pred, ix):
-        d = np.linalg.norm(pred - Jf[ix], axis=-1) * V[ix]
-        return float((d.sum(1) / np.maximum(V[ix].sum(1), 1)).mean())
-
-    best = None
-    for k in cfg["knn_grid"]["k"]:
-        for tau in cfg["knn_grid"]["tau"]:
-            p = knn_decode(e_va, e_tr, J[tr], V[tr], k=k, tau=tau)
-            s = val_mpjpe(p[sel_v], va[sel_v])
-            if best is None or s < best[0]:
-                best = (s, k, tau)
-    _, K, TAU = best
-    res["knn_selection"] = {"k": K, "tau": TAU, "val_mpjpe_visible": round(best[0], 4),
-                            "grid": cfg["knn_grid"]["k"], "tau": cfg["knn_grid"]["tau"]}
-    print("kNN selection: k=%d tau=%.2f (val %.3f)" % (K, TAU, best[0]), flush=True)
+    # (k, tau) are chosen on the uncovered validation frames only, by
+    # visible-joint frame-macro MPJPE; the test split never takes part.
+    sel = select_knn([e[sel_v] for e in e_va], e_tr, J[tr], V[tr],
+                     Jf[va][sel_v], V[va][sel_v],
+                     tuple(cfg["knn_grid"]["k"]), tuple(cfg["knn_grid"]["tau"]))
+    K, TAU = sel["k"], sel["tau"]
+    res["knn_selection"] = {"k": K, "tau": TAU,
+                            "val_mpjpe_visible": round(sel["val_mpjpe_visible"], 4),
+                            "grid_k": sel["grid_k"], "grid_tau": sel["grid_tau"]}
+    print("kNN selection: k=%d tau=%.2f (val %.3f)" % (K, TAU, sel["val_mpjpe_visible"]),
+          flush=True)
 
     pv0 = knn_decode(e_va, e_tr, J[tr], V[tr], k=K, tau=TAU)
     pt0 = knn_decode(e_te, e_tr, J[tr], V[tr], k=K, tau=TAU)
@@ -191,7 +318,7 @@ def main():
     subs = np.unique(sid[te])
     per_j, per_s, occ = {}, {}, {}
     for name, d in arms.items():
-        pred = d["test_tta"] if not a.no_tta else d["test_noTTA"]
+        pred = d[sel_t_key]
         hit = M.pck_hits(pred, Jf[te], V[te])
         vis = V[te]
         per_j[name] = {str(c): round(float(hit[sel_t][:, c].mean()), 4) for c in range(NJ)}
@@ -227,32 +354,9 @@ def main():
     }
 
     if a.timing:
-        dev = device()
-        res["timing"] = {"device": dev, "note": "batch=1, excludes data loading"}
-        with torch.no_grad():
-            one = xt[te[:1]].to(dev)
-            for _ in range(5):
-                f1[0](one)
-            t = time.time()
-            for _ in range(50):
-                f1[0](one)
-            if dev == "cuda":
-                torch.cuda.synchronize()
-            enc_ms = (time.time() - t) / 50 * 1000
-            t = time.time()
-            knn_decode([joint_embeddings(f1[0], xt, te[:64])], [e_tr[0]], J[tr], V[tr], k=K, tau=TAU)
-            ret_ms = (time.time() - t) / 64 * 1000
-            net0 = load_local(weights, 0)
-            t = time.time()
-            refine(net0, pn, ctx, bt0[:64], te[:64], joints=tuple(j["joints"]), c=crop)
-            loc_ms = (time.time() - t) / 64 * 1000
-        res["timing"].update({
-            "encoder_ms_per_frame": round(enc_ms, 3),
-            "retrieval_ms_per_frame": round(ret_ms, 3),
-            "localnet_ms_per_frame": round(loc_ms, 3),
-            "end_to_end_ms": {"M2_argmax": round(enc_ms, 3),
-                              "F1_kNN": round(enc_ms + ret_ms, 3),
-                              "JLC": round(6 * enc_ms + ret_ms + loc_ms, 3)}})
+        res["timing"] = measure_timing(
+            xt, te, tr, weights, f1, m2, base_nets, e_tr, b_tr, bt0,
+            J, V, pn, ctx, pn_f, ctx_f, j["joints"], crop, K, TAU, j["k"], j["tau"])
 
     res["wall_s"] = round(time.time() - t0, 1)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -264,13 +368,18 @@ def main():
             a.pred_out,
             **{("%s_%s" % (n, k)): d[k] for n, d in arms.items()
                for k in ("val_noTTA", "test_noTTA", "val_tta", "test_tta")},
-            idx_val=va, idx_test=te, subject_test=sid[te])
+            idx_val=va, idx_test=te, subject_val=sid[va], subject_test=sid[te],
+            n_frames=len(data["x"]), split=os.path.basename(split_path),
+            cache=os.path.basename(cache), tta=not a.no_tta)
 
-    print("\n== main table (uncovered, %s) ==" % ("TTA on" if not a.no_tta else "TTA off"))
+
+    print("\n== main table (uncovered, TTA %s) ==" % ("off" if a.no_tta else "on"))
     for n, v in table.items():
-        print("  %-10s val PCKh %.4f  test PCKh %.4f  MPJPE %.3f  (no TTA %.4f)"
-              % (n, v["val_tta"]["official_pck"], v["test_tta"]["official_pck"],
-                 v["test_tta"]["mpjpe_all"], v["test_noTTA"]["official_pck"]))
+        print("  %-10s val PCKh %.4f  test PCKh %.4f  MPJPE %.3f  (TTA %s: %.4f / %.3f)"
+              % (n, v[sel_v_key]["official_pck"], v[sel_t_key]["official_pck"],
+                 v[sel_t_key]["mpjpe_all"], "on" if a.no_tta else "off",
+                 v[other_t_key]["official_pck"], v[other_t_key]["mpjpe_all"]))
+    print("  (statistics below use %s)" % sel_t_key)
     print("== paired, subject level ==")
     for k, v in res["paired_bootstrap"].items():
         print("  %-22s %+.2f pp  CI[%+.2f, %+.2f]  %d/%d"

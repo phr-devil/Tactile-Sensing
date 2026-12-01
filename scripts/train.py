@@ -4,11 +4,16 @@
 Arms
 ----
 f1   ranking objective, flip+shift augmentation          (reference encoder)
-d2   f1 + bone-displacement branch + limb attention term
-e3   d2 with batch 128 instead of 256
+d2   f1 + bone-displacement branch + limb attention term, batch 256
+e3   f1 + bone-displacement branch, batch 128, *without* the limb attention term
 r1n  ranking objective, flip-only augmentation           (2x2 control)
 m2   soft-argmax coordinate regression                   (heatmap encoder)
 jlc  local refinement on top of the six f1/d2/e3 encoders
+
+Note that ``e3`` is not "``d2`` at batch 128": the auxiliary limb-attention
+term is applied to ``d2`` only (``if arm == "D2":`` in the research code), so
+the two arms differ in the batch size *and* in that term. The difference is
+kept exactly as it was trained; see README, "What each arm actually changes".
 
 The pipeline used in the paper is ten fits: ``f1 d2 e3 m2 jlc`` x ``0 1``.
 
@@ -35,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models.data import (load_cache, feature_image, normalise, as_tensor,  # noqa: E402
                          load_split, split_indices, default_cache, describe)
-from models.encoder import (Encoder, NJ, RAW_H, RAW_W, PERM, PAR, SEG_J, LIMB,  # noqa: E402
+from models.encoder import (Encoder, NJ, PAR, SEG_J, LIMB,  # noqa: E402
                             augment, augment_no_shift, joint_distance, rank_nce)
 from models.jlc import LocalNet, extract_crops                          # noqa: E402
 from models.retrieval import knn_decode, joint_embeddings               # noqa: E402
@@ -63,7 +68,8 @@ def prepare(split_path, cache_path):
 
 
 # ------------------------------------------------------------------- encoders
-def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
+def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
+                  split_name="split_official.json"):
     torch.manual_seed(seed)
     np.random.seed(seed)
     a = cfg["arms"][arm]
@@ -118,7 +124,9 @@ def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
             if arm == "d2":
                 # weak supervision that pulls the attention centroid of the four
                 # extremities towards the true joint, so the bone branch has a
-                # trustworthy input at inference time
+                # trustworthy input at inference time. Deliberately *not* applied
+                # to e3: that arm was trained without it, and adding it here would
+                # change the arm that the JLC ensemble depends on.
                 sc = torch.tensor([5.0 / 41.0, 11.0 / 95.0], device=dev)
                 tgt = jb[:, LIMB] * sc
                 la = (torch.linalg.norm(ac[:, LIMB] - tgt, dim=-1)
@@ -141,12 +149,18 @@ def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
             print("  ep%03d loss %.4f  %.0fs" % (ep, tot / max(nb, 1), time.time() - t0),
                   flush=True)
 
+    if dry:
+        # fewer than four batches fitted (train split smaller than the batch):
+        # --dry must never leave a checkpoint behind, so stop before saving
+        print("DRY: only %d batch(es) fitted, nothing written" % it, flush=True)
+        return None
+
     net.eval()
     os.makedirs(out, exist_ok=True)
     torch.save(net.state_dict(), os.path.join(out, "enc_%s_s%d.pt" % (arm, seed)))
     meta = {"arm": arm, "seed": seed, "epochs": epochs, "batch": batch, "params": npar,
             "rel": rel, "aug": a["aug"], "wall_s": round(time.time() - t0, 1),
-            "split": os.path.basename(str(split_path)), "inference": "eval",
+            "split": split_name, "inference": "eval",
             "selection": "last_epoch"}
     with open(os.path.join(out, "meta_%s_s%d.json" % (arm, seed)), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
@@ -155,7 +169,8 @@ def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
 
 
 # ------------------------------------------------------------------------- m2
-def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
+def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
+                      split_name="split_official.json"):
     """Soft-argmax arm: the attention centroid *is* the prediction."""
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -209,12 +224,18 @@ def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
             print("  ep%03d loss %.4f  %.0fs" % (ep, tot / max(nb, 1), time.time() - t0),
                   flush=True)
 
+    if dry:
+        # fewer than four batches fitted (train split smaller than the batch):
+        # --dry must never leave a checkpoint behind, so stop before saving
+        print("DRY: only %d batch(es) fitted, nothing written" % it, flush=True)
+        return None
+
     net.eval()
     os.makedirs(out, exist_ok=True)
     torch.save({"enc": net.state_dict(), "head_e": head_e.state_dict(),
                 "head_z": head_z.state_dict()}, os.path.join(out, "mse2_m2_s%d.pt" % seed))
     meta = {"arm": "m2", "seed": seed, "epochs": epochs, "batch": batch, "params": npar,
-            "loss": "soft_argmax + 0.5*linear_e + 0.25*linear_z",
+            "loss": "soft_argmax + 0.5*linear_e + 0.25*linear_z", "split": split_name,
             "wall_s": round(time.time() - t0, 1), "inference": "eval",
             "selection": "last_epoch"}
     with open(os.path.join(out, "meta_m2_s%d.json" % seed), "w", encoding="utf-8") as f:
@@ -224,7 +245,8 @@ def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs"):
 
 
 # ------------------------------------------------------------------------ jlc
-def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs"):
+def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs",
+              split_name="split_official.json"):
     """Local refinement. The base prediction comes from the six frozen encoders.
 
     Fitting budget: this is one fit, but the arm depends end-to-end on six
@@ -296,7 +318,9 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs"):
           % (seed, npar, len(frame_of), len(tr), len(joints)), flush=True)
     opt = torch.optim.Adam(net.parameters(), lr=a["lr"], weight_decay=a["weight_decay"])
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
-    jt = torch.from_numpy(data["J"]).float()
+    # numpy, not a tensor: the validation metric below is plain numpy, and mixing
+    # the two raised TypeError on the first validation epoch
+    jt = data["J"].astype(np.float32)
 
     def refine_split(ctr, ix):
         net.eval()
@@ -313,9 +337,12 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs"):
             out_pred[:, j] = np.concatenate(res, 0) + org
         return out_pred
 
-    def val_mpjpe(pred):
-        d = np.linalg.norm(pred - jt[va], axis=-1) * data["V"][va]
-        return float((d.sum(1) / np.maximum(data["V"][va].sum(1), 1)).mean())
+    def val_mpjpe(pred, ix=va):
+        # visible-joint frame-macro MPJPE on the split given by ``ix``; the model
+        # selection metric, so it must be the same for the dry probe and for the
+        # periodic validation (the dry probe only looks at a few frames).
+        d = np.linalg.norm(pred - jt[ix], axis=-1) * data["V"][ix]
+        return float((d.sum(1) / np.maximum(data["V"][ix].sum(1), 1)).mean())
 
     best = (1e9, None, -1)
     it, t0 = 0, time.time()
@@ -344,8 +371,12 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs"):
                 break
         sch.step()
         if dry and it >= 2:
-            print("DRY eval path ok, dummy val %.2f" % val_mpjpe(refine_split(bv[:32], va[:32])),
-                  flush=True)
+            # the probe must run on a slice of the validation split *and* score
+            # that same slice: scoring 32 predictions against all 2430 frames is
+            # a shape mismatch, not a smoke test.
+            nv = min(32, len(va))
+            print("DRY eval path ok, probe val %.2f"
+                  % val_mpjpe(refine_split(bv[:nv], va[:nv]), va[:nv]), flush=True)
             return None
         if (ep + 1) % 5 == 0 or ep == epochs - 1:
             v = val_mpjpe(refine_split(bv, va))
@@ -356,12 +387,17 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs"):
                 best = (v, {k: v_.detach().cpu().clone()
                             for k, v_ in net.state_dict().items()}, ep)
 
+    if dry:
+        print("DRY: only %d batch(es) fitted, nothing written" % it, flush=True)
+        return None
+
     net.load_state_dict(best[1])
     os.makedirs(out, exist_ok=True)
     torch.save(best[1], os.path.join(out, "jlc_s%d.pt" % seed))
     meta = {"arm": "jlc", "seed": seed, "epochs": epochs, "best_epoch": best[2],
             "params_localnet": npar, "crop": crop, "joints": list(joints),
             "k": a["k"], "tau": a["tau"], "base": a["base"], "seeds": a["seeds"],
+            "split": split_name,
             "val_mpjpe": round(best[0], 4), "base_val_mpjpe": round(val_mpjpe(bv), 4),
             "wall_s": round(time.time() - t0, 1), "inference": "eval",
             "selection": "best val MPJPE every 5 epochs"}
@@ -387,15 +423,16 @@ def main():
     cfg = load_cfg()
     cache = a.cache or default_cache()
     epochs = a.epochs or (cfg["epochs_jlc"] if a.arm == "jlc" else cfg["epochs_encoder"])
+    split_name = os.path.basename(a.split)
     data, idx, xt, _ = prepare(a.split, cache)
     print("split=%s %s" % (a.split, describe(data, idx)), flush=True)
 
     if a.arm == "m2":
-        train_soft_argmax(a.seed, cfg, data, idx, xt, epochs, a.dry, a.out)
+        train_soft_argmax(a.seed, cfg, data, idx, xt, epochs, a.dry, a.out, split_name)
     elif a.arm == "jlc":
-        train_jlc(a.seed, cfg, data, idx, epochs, a.dry, a.out)
+        train_jlc(a.seed, cfg, data, idx, epochs, a.dry, a.out, split_name)
     else:
-        train_encoder(a.arm, a.seed, cfg, data, idx, xt, epochs, a.dry, a.out)
+        train_encoder(a.arm, a.seed, cfg, data, idx, xt, epochs, a.dry, a.out, split_name)
 
 
 if __name__ == "__main__":

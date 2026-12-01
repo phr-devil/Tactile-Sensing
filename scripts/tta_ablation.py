@@ -29,13 +29,14 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from models.encoder import NJ, PERM                                  # noqa: E402
-from models.retrieval import joint_embeddings, knn_decode            # noqa: E402
+from models.encoder import PERM                                     # noqa: E402
+from models.retrieval import joint_embeddings, knn_decode, select_knn  # noqa: E402
 from models.heatmap import centroids, decode_centroids               # noqa: E402
 from models.jlc import refine                                        # noqa: E402
 from models.tta import mirror_x, relabel, flip_tta, MIRROR_RAW, MIRROR_FEATURE  # noqa: E402
 from models import metrics as M                                      # noqa: E402
-from common import (prepare, load_encoder, load_soft_argmax, load_local, load_json)  # noqa: E402
+from common import (prepare, resolve, rel_to_repo, load_encoder,  # noqa: E402
+                    load_soft_argmax, load_local, load_json)
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VARIANTS = ("00", "10_mirror", "01_relabel", "11_mirror_relabel", "query_perm")
@@ -53,17 +54,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--split", default=os.path.join(HERE, "configs", "split_dev.json"))
     ap.add_argument("--cache", default=None)
-    ap.add_argument("--weights", default="runs")
+    ap.add_argument("--weights", default=os.path.join(HERE, "runs"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--min-gain-pp", type=float, default=0.2)
     a = ap.parse_args()
 
     cfg = load_json(os.path.join(HERE, "configs", "eval.json"))
-    data, idx, xt = prepare(a.split, a.cache)
+    weights = resolve(a.weights)
+    data, idx, xt = prepare(resolve(a.split), a.cache)
     tr, va, te = idx["train"], idx["val"], idx["test"]
     J, Jf, V, cov = data["J"], data["J_full"], data["V"], data["cov"]
     sel = {"val": cov[va] == 0, "test": cov[te] == 0}
-    res = {"split": os.path.basename(a.split), "weights": a.weights,
+    res = {"split": os.path.basename(a.split), "weights": rel_to_repo(weights),
            "decision_rule": "TTA on if the validation PCKh gain is >= %.1f pp" % a.min_gain_pp,
            "variants": list(VARIANTS)}
 
@@ -73,9 +75,19 @@ def main():
     tables = {}
 
     # ------------------------------------------------------------ F1 retrieval
-    f1 = {s: load_encoder(a.weights, "f1", s) for s in (0, 1)}
+    f1 = {s: load_encoder(weights, "f1", s) for s in (0, 1)}
     lib = [joint_embeddings(n, xt, tr) for n in f1.values()]
-    K, TAU = cfg["jlc"]["k"], cfg["jlc"]["tau"]
+    qv = [joint_embeddings(n, xt, va) for n in f1.values()]
+    # same (k, tau) rule as scripts/evaluate.py: chosen on the uncovered
+    # validation frames by visible-joint MPJPE, so the two scripts cannot drift
+    kn = select_knn([e[sel["val"]] for e in qv], lib, J[tr], V[tr],
+                    Jf[va][sel["val"]], V[va][sel["val"]],
+                    tuple(cfg["knn_grid"]["k"]), tuple(cfg["knn_grid"]["tau"]))
+    K, TAU = kn["k"], kn["tau"]
+    res["knn_selection"] = {"k": K, "tau": TAU,
+                            "val_mpjpe_visible": round(kn["val_mpjpe_visible"], 4)}
+    print("kNN selection: k=%d tau=%.2f (val %.3f)" % (K, TAU, kn["val_mpjpe_visible"]),
+          flush=True)
     for which, ix in (("val", va), ("test", te)):
         up = knn_decode([joint_embeddings(n, xt, ix) for n in f1.values()],
                         lib, J[tr], V[tr], k=K, tau=TAU)
@@ -88,7 +100,7 @@ def main():
         tables["F1_kNN|" + which] = t
 
     # -------------------------------------------------------------- M2 readout
-    m2 = {s: load_soft_argmax(a.weights, s) for s in (0, 1)}
+    m2 = {s: load_soft_argmax(weights, s) for s in (0, 1)}
     for which, ix in (("val", va), ("test", te)):
         up = decode_centroids(np.mean([centroids(n, xt, ix) for n in m2.values()], 0))
         fl = decode_centroids(np.mean([centroids(n, xt, ix, flip=True)
@@ -100,7 +112,7 @@ def main():
     # --------------------------------------------------------------------- JLC
     j = cfg["jlc"]
     base = [(b, s) for b in j["base"] for s in (0, 1)]
-    nets = {k: load_encoder(a.weights, *k) for k in base}
+    nets = {k: load_encoder(weights, *k) for k in base}
     blib = [joint_embeddings(n, xt, tr) for n in nets.values()]
     mu, sd = data["raw"][tr].mean(), data["raw"][tr].std() + 1e-6
     pn = (data["raw"] - mu) / sd
@@ -112,7 +124,7 @@ def main():
     for which, ix in (("val", va), ("test", te)):
         ups, fls = [], []
         for s in (0, 1):
-            net = load_local(a.weights, s)
+            net = load_local(weights, s)
             b_up = knn_decode([joint_embeddings(n, xt, ix) for n in nets.values()],
                               blib, J[tr], V[tr], k=j["k"], tau=j["tau"])
             b_fl = knn_decode([joint_embeddings(n, xt, ix, flip=True) for n in nets.values()],

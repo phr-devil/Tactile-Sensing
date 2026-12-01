@@ -13,14 +13,16 @@ claims, each with code and numbers behind it:
 1. **The decoder has to match the training objective.** With the same backbone, data
    and augmentation, a ranking objective only makes the retrieval read-out work and a
    soft-argmax objective only makes the heatmap read-out work. The 2×2 interaction is
-   **+89.8 PCKh points** (21/21 subjects, 95% CI [86.0, 93.6]).
+   **+89.8 PCKh points** (21/21 subjects, 95% CI [86.0, 93.6]) — a magnitude that comes
+   from one cell sitting *below* the constant-pose floor, so it reads as "a mismatched
+   read-out is unusable", not as a calibrated effect size.
 2. **The two read-outs fail on different joints.** Retrieval is better where joints are
    well imaged, soft-argmax is better where they are not. The subject-level interaction
    is **+9.5 points** (12/12 subjects, CI [5.8, 13.4]) with a sign reversal at joint
    level: +36 points at the left hip, −13 at the right wrist.
 3. **Accuracy differences are small next to the cost differences.** From the cheapest to
    the most expensive arm the gap is **2.3 PCKh points**, paid for with 3.0× storage and
-   7× latency.
+   at least 14× per-frame latency.
 
 ## Results
 
@@ -31,8 +33,8 @@ on, PCKh@0.5 tolerance = 0.5·‖head − thorax‖, 540 test frames.
 | arm | params | val PCKh | **test PCKh** | test MPJPE | no TTA | library |
 |---|---|---|---|---|---|---|
 | `M2_argmax` soft-argmax | 0.67 M | 0.7722 | **0.7713** | 6.99 | 0.7574 | 0 MB |
-| `F1_kNN` retrieval | 0.67 M | 0.7832 | **0.7832** | 6.93 | 0.7774 | 22.7 MB |
-| `JLC` retrieval + local refinement | 2.40 M | 0.7960 | **0.7943** | 6.82 | 0.7907 | 67.0 MB |
+| `F1_kNN` retrieval | 0.67 M | 0.7832 | **0.7832** | 6.93 | 0.7774 | 22.5 MB |
+| `JLC` retrieval + local refinement | 2.40 M | 0.7960 | **0.7943** | 6.82 | 0.7907 | 66.8 MB |
 
 Pooling all three cover conditions gives 0.7735 / 0.7834 / 0.7932, i.e. the ranking does
 not depend on the cover filter.
@@ -56,13 +58,27 @@ Visibility split (1204 of 7560 test joint samples are low-visibility):
 The order of the three arms flips between the two columns. That is the whole point of the
 third finding: a single pooled PCKh averages this structure away.
 
-Cost, measured with `scripts/evaluate.py --timing` on one RTX 4080, batch size 1:
+Cost. Parameters and library storage are exact; latency was **measured** with
+`scripts/evaluate.py --timing` on one RTX 4080 with everything the reported numbers use
+(both seeds, the six JLC encoders, both TTA views). Two regimes are given because they
+answer different questions: `streaming` is one frame per call, `batched` is 32 frames per
+call, i.e. throughput. Cache loading is excluded and the device is synchronised; values
+are medians over 5 repeats.
 
-| arm | parameters | reference library | latency |
-|---|---|---|---|
-| `M2_argmax` | 0.67 M | 0 MB | 1.38 ms |
-| `F1_kNN` | 0.67 M | 22.7 MB | 2.36 ms |
-| `JLC` | 2.40 M | 67.0 MB | 9.88 ms |
+| arm | parameters | reference library | streaming | batched |
+|---|---|---|---|---|
+| `M2_argmax` | 0.67 M | 0 MB | 5.7 ms | 0.16 ms |
+| `F1_kNN` | 0.67 M | 22.5 MB | 18.2 ms | 1.57 ms |
+| `JLC` | 2.40 M | 66.8 MB | 81.2 ms | 8.11 ms |
+
+Both columns include this implementation's per-call overhead, which dominates at batch 1
+(a 0.67 M-parameter forward costs ~1.4 ms of pure launch/copy latency here). The batched
+column is the closer proxy for model compute; the ratio between the cheapest and the most
+expensive arm is 14× streaming and 50× batched, so the "cost" claim does not depend on the
+regime — only its magnitude does. An earlier version of this table reported 9.9 ms for
+JLC; that was an **estimate** (one encoder, one retrieval pass, one local net, no TTA,
+no six-way retrieval) and undercounted by roughly 8×, see `estimated_ms_per_frame` in
+`results/main_table.json`.
 
 All numbers above are reproduced by this repository, see
 [Reproduction status](#reproduction-status).
@@ -82,7 +98,8 @@ configs/         split definitions, training budgets, evaluation settings
 scripts/         prepare_data, train, evaluate, tta_ablation, occlusion_analysis, readout_matrix
 results/         the numbers quoted above, as written by the scripts
 tests/           shape/parameter checks, metric definitions, TTA invariants, split rules,
-                 and a test that recomputes the main table from saved predictions
+                 a test that recomputes the main table from saved predictions, and
+                 synthetic-cache smoke tests that run the training entry point
 ```
 
 ## Installation
@@ -141,22 +158,51 @@ done
 
 Weights land in `runs/` and are picked up by the evaluation scripts. Budgets live in
 `configs/train.json` (160 epochs, AdamW 1.2e-3, OneCycle, batch 256 — 128 for `e3`; JLC
-60 epochs, Adam 2e-3, batch 128, crop 64). Add `--dry` for a two-epoch smoke test that
-writes nothing; `--split configs/split_dev.json` switches to the internal 60/21/21 split.
+60 epochs, Adam 2e-3, batch 128, crop 64). `--dry` fits four batches (two for JLC), runs
+the refinement step on a 32-frame validation slice and writes nothing — that is how the
+smoke tests use it; `--split configs/split_dev.json` switches to the internal 60/21/21
+split.
 
 Reported training time on one RTX 4080: about 160 s per encoder fit, 45 s per soft-argmax
 fit, 280 s per refinement fit.
 
+### What each arm actually changes
+
+Written down because the names are not self-explanatory and two of them differ in more
+than one way:
+
+| arm | backbone | bone branch (`u`) | limb-attention term | batch | augmentation |
+|---|---|---|---|---|---|
+| `f1` | same | no | no | 256 | flip + shift + gain |
+| `d2` | same | yes | yes (weight 0.10) | 256 | flip + shift + gain |
+| `e3` | same | yes | **no** | 128 | flip + shift + gain |
+| `r1n` | same | no | no | 256 | flip + gain (no shift) |
+| `m2` | same | no | no | 256 | flip + gain (no shift) |
+
+`e3` is therefore *not* "`d2` at batch 128": the auxiliary term that pulls the attention
+centroid of the four extremities towards the joint is applied to `d2` only. This is how
+the arm was trained and it is kept unchanged; the code says so explicitly in
+`scripts/train.py`. It matters because `e3` is one of the six encoders that JLC depends
+on, so "improving" it would silently change the cascade arm.
+
+The reported training time above is a wall-clock figure from a single run, not a
+benchmark.
+
 ## Evaluation
 
 ```bash
-python scripts/evaluate.py --pred-out runs/pred.npz --timing
+python scripts/evaluate.py --pred-out runs/pred.npz --timing --out results/main_table.json
 ```
 
-Writes `results/main_table.json` (or `--out`) and prints the three-arm table plus the
-paired intervals. `runs/pred.npz` holds the per-frame predictions used by
-`tests/test_reproduce.py` and by the visibility analysis. Useful flags: `--no-tta`,
-`--split`, `--cache`, `--weights`.
+Writes the main table (default `results/eval_reproduced.json`, which is git-ignored) and
+prints the three-arm table plus the paired intervals. `runs/pred.npz` holds the per-frame
+predictions used by `tests/test_reproduce.py` and by the visibility analysis; it also
+records the split, the cache size and the subject ids so a mismatch is refused rather
+than silently mis-scored. Useful flags: `--no-tta` (reports the no-TTA column
+everywhere, not just in the statistics), `--split`, `--cache`, `--weights`.
+
+`--timing` measures two regimes (see [Results](#results)) and keeps the older
+`estimated_ms_per_frame` decomposition next to them so the difference is visible.
 
 Further analyses:
 
@@ -171,9 +217,25 @@ python scripts/occlusion_analysis.py --pred runs/pred.npz
 python scripts/readout_matrix.py --weights runs_dev
 ```
 
+`readout_matrix.py` also prints a **constant-pose floor** — the same metric applied to the
+per-joint mean training pose, with no model involved. On the development split the floor is
+0.229 PCKh / 20.35 MPJPE, while `r1n|argmax` reaches 0.167 / 20.90, i.e. *below* the floor.
+The +89.8-point interaction is therefore driven by a cell that is worse than a constant
+prediction, and should be read as "a mismatched read-out is unusable" rather than as an
+effect size. The two `argmax` cells also carry no per-frame variation of their own, so
+their intervals are narrower than a model-based cell's would be.
+
+The 2×2 needs an `r1n` encoder, which is not distributed. To rebuild it from scratch:
+
+```bash
+python scripts/train.py --arm r1n --split configs/split_dev.json --out runs_dev
+python scripts/train.py --arm m2  --split configs/split_dev.json --out runs_dev
+python scripts/readout_matrix.py --weights runs_dev
+```
+
 ## Numerical notes
 
-Four things that are easy to get wrong and that cost us real time. They are asserted in
+Six things that are easy to get wrong and that cost us real time. They are asserted in
 `tests/` where possible.
 
 **Batch-norm mode.** The projection necks are `BatchNorm1d(affine=False)`, so in training
@@ -201,6 +263,23 @@ the peak" only matters for a hard argmax. And the 1-pixel right shift used in th
 reference implementation is the identity here, because mirroring and the shift act in the
 same direction: `(W−1)−(x+1) ≡ (W−2)−x`.
 
+**The two arms mirror about different constants, and neither second view is as good as
+the first.** Retrieval coordinates live on the 84-wide pressure grid and mirror about
+`W−1 = 83`; soft-argmax coordinates are decoded from the 6-wide feature grid and mirror
+about `2·(POOL_W−1) = 82`, because decoding maps feature index 5 to 82. The two differ by
+one pixel precisely because of the shift identity above. The mirrored view is also
+slightly *worse* than the upright one on its own — 7.92 vs 7.66 for `F1`, 7.72 vs 7.70 for
+`M2` (val MPJPE) — so TTA helps by variance reduction, not because the two views are
+equally good. It would be wrong to describe this as an exactly equivariant second view.
+
+**The ranking target is a distance over all 14 joints, not only the visible ones.** `J`
+stores invisible joints at the origin, and `joint_distance` measures all of them; the
+visibility mask selects which *pairs* enter the loss, it does not change the distance
+itself. Two frames whose invisible joints are both zero are therefore pulled together by
+that coordinate. This is the objective the published weights were trained with, it is
+asserted in `tests/test_encoder.py`, and it is left unchanged on purpose: fixing it would
+produce different weights and no longer reproduce the table above.
+
 **"Low visibility" is not "covered by a blanket".** It is the SLP per-joint visibility
 flag, which is 0 when the annotators marked the joint as occluded *or* when the
 homography pushes it outside the pressure array. The mechanism is a limb without usable
@@ -212,7 +291,10 @@ Verified in this repository, on a fresh virtual environment, from the scripts ab
 
 - `scripts/prepare_data.py` rebuilds a cache whose pressure, labels, visibility, subject
   and cover arrays are **bit-identical** to the one used for the paper
-  (13,770 frames), and whose unmasked labels match the evaluation labels exactly.
+  (13,770 frames), and whose unmasked labels match the evaluation labels exactly. (Checked
+  in an earlier session against the raw release, which is not installed on the machine
+  used for the present revision; the frame-order guard added since then raises instead of
+  reordering, so it cannot change the result.)
 - `scripts/evaluate.py` reproduces the frozen main table to the last printed digit
   (0.7832 / 0.7713 / 0.7943, MPJPE 6.933 / 6.990 / 6.817) from the locally archived
   weights. The same command was rerun under a clean `venv` on CPU from a copy of the
@@ -226,10 +308,13 @@ Verified in this repository, on a fresh virtual environment, from the scripts ab
   12/12 subjects.
 - `scripts/readout_matrix.py` reproduces the 2×2 matrix and the +89.77 interaction
   (21/21 subjects).
-- `pytest tests` collects 32 tests. Without the dataset or the weights, 29 pass and 3 skip;
-  with `data/slp_cache.npz` and `runs/pred.npz` present all 32 pass, the last three
-  recomputing the main table, the subject-level scores and the paired interval from the
-  saved predictions.
+- `scripts/evaluate.py --timing` measures the latency table; the older estimate is kept in
+  the same JSON for comparison.
+- `pytest tests` collects 46 tests, including synthetic-cache smoke tests that run
+  `scripts/train.py` end to end for `f1`, `m2` and the JLC dry path. Without the dataset or
+  the weights, 43 pass and 3 skip; with `data/slp_cache.npz` and `runs/pred.npz` present
+  all 46 pass, the last three recomputing the main table, the subject-level scores and the
+  paired interval from the saved predictions.
 
 Not verified / not shipped:
 
@@ -237,6 +322,12 @@ Not verified / not shipped:
   restricts redistribution, so the exact numbers require re-training (10 fits, ~40 min).
   The archived weights behind `results/*.json` were produced by the same code path with
   the same seeds.
+- **No full re-fit was run for this revision.** Training is exercised by the synthetic
+  smoke tests and by `--dry` on the real cache (four batches plus one validation pass per
+  arm), not by a complete 160-epoch fit. Until this revision the JLC arm could not be
+  trained at all: its validation metric mixed numpy and torch operands, so the first
+  evaluation raised `TypeError`. Fixed here and covered by a test, but the fix was not
+  followed by a full retrain, so "JLC retrains to the same numbers" remains unverified.
 - **No end-to-end run on a second machine.** Training was executed on one RTX 4080;
   cross-hardware numerical differences were not characterised beyond the CPU/GPU
   agreement reported above.
@@ -246,7 +337,8 @@ Not verified / not shipped:
 - **`F1` retrieval selects (k, τ) on the validation split by visible-joint MPJPE**, the
   criterion frozen before test was scored; scoring the same grid by all-joint MPJPE would
   pick k=120 instead of 80 (val 7.42 vs 7.66, test 0.7794 vs 0.7774 without TTA). See
-  `configs/eval.json`.
+  `configs/eval.json`. The 2×2 script deliberately keeps its own (all-joint) criterion,
+  which is what its frozen numbers were produced with.
 
 ## Limitations
 
@@ -265,6 +357,13 @@ Not verified / not shipped:
   are limited by the number of people, not the number of frames.
 - **One sensing substrate.** Pressure arrays only. Floor-pressure datasets are not a
   second in-bed substrate, so nothing here should be read as cross-device generality.
+- **The latency numbers describe this implementation, not the models.** A single-frame
+  forward costs about 1.4 ms of launch and copy overhead here, so the streaming column is
+  dominated by Python and host↔device traffic and says little about a fused deployment.
+  What survives is the ordering and the ratio between arms; the absolute values should be
+  read as an upper bound. The batched column is the closer proxy for model compute, and
+  the constant-pose floor in the 2×2 is the only number in this repository that involves
+  no model at all.
 
 ## Citation
 

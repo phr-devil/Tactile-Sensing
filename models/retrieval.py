@@ -54,6 +54,9 @@ def knn_decode(query, library, joints, visible, k=80, tau=0.05):
         Library visibility; invisible joints are given zero weight.
     """
     n = len(query[0])
+    # a library smaller than k (a reduced cache, or the synthetic cache in the
+    # tests) would otherwise fail inside argpartition with "kth out of bounds"
+    k = max(1, min(int(k), len(joints)))
     out = np.zeros((n, NJ, 2), dtype=np.float32)
     for j in range(NJ):
         s = sum(q[:, j] @ l[:, j].T for q, l in zip(query, library)) / len(query)
@@ -64,19 +67,22 @@ def knn_decode(query, library, joints, visible, k=80, tau=0.05):
     return out
 
 
-def select_knn_params(query, library, joints, visible, val_idx, score_fn,
-                      k_grid=(40, 80, 120), tau_grid=(0.02, 0.05, 0.1)):
-    """Grid-search (k, tau) on the validation split only.
+def select_knn(query, library, joints, visible, gt, vis,
+               k_grid=(40, 80, 120), tau_grid=(0.02, 0.05, 0.1)):
+    """Grid-search ``(k, tau)`` on the validation split by visible-joint MPJPE.
 
-    ``score_fn(pred)`` must return a scalar error (lower is better). The test
+    ``gt``/``vis`` describe the validation frames that ``query`` was computed on.
+    The score is the frame-macro error over visible joints, the criterion that was
+    frozen before the test split was scored (see ``configs/eval.json``). The test
     split never takes part in this choice.
     """
     best = None
     for k in k_grid:
         for tau in tau_grid:
             p = knn_decode(query, library, joints, visible, k=k, tau=tau)
-            s = score_fn(p, val_idx)
+            d = np.linalg.norm(p - gt, axis=-1) * vis
+            s = float((d.sum(1) / np.maximum(vis.sum(1), 1)).mean())
             if best is None or s < best[0]:
                 best = (s, k, tau)
-    return {"k": best[1], "tau": best[2], "val_score": float(best[0]),
-            "k_grid": list(k_grid), "tau_grid": list(tau_grid)}
+    return {"k": best[1], "tau": best[2], "val_mpjpe_visible": best[0],
+            "grid_k": list(k_grid), "grid_tau": list(tau_grid)}

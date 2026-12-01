@@ -90,17 +90,21 @@ def paired_bootstrap(scores_a, scores_b, n_boot=4000, seed=11):
             "n": int(len(dif))}
 
 
-def interaction(scores_a_occ, scores_a_vis, scores_b_occ, scores_b_vis):
+def interaction(scores_a_occ, scores_a_vis, scores_b_occ, scores_b_vis,
+                n_boot=10000, seed=44):
     """Per-subject interaction ``I = (A-B | low-vis) - (A-B | visible)``.
 
     Positive ``I`` means arm A gains relative to B where joints are poorly
     visible: the two arms fail on different joints instead of one dominating.
+    The four inputs are ``{subject: score}`` for the same subjects. The interval
+    is a bootstrap over *subjects*, because frames inside one subject are not
+    independent.
     """
     keys = sorted(set(scores_a_occ) & set(scores_a_vis)
                   & set(scores_b_occ) & set(scores_b_vis))
     vals = np.array([(scores_a_occ[k] - scores_b_occ[k])
                      - (scores_a_vis[k] - scores_b_vis[k]) for k in keys])
-    mean, ci = bootstrap_ci(vals, 10000, 44)
+    mean, ci = bootstrap_ci(vals, n_boot, seed)
     return {"I_pp": round(mean * 100, 2),
             "ci95_pp": [round(c * 100, 2) for c in ci],
             "n_subjects": int(len(vals)),

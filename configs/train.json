@@ -26,7 +26,7 @@
    "rel": true,
    "aug": "shift",
    "batch": 128,
-   "objective": "same as d2, batch 128"
+   "objective": "ranking + bone-displacement branch, batch 128; the limb attention term of d2 is NOT applied (as trained)"
   },
   "r1n": {
    "rel": false,

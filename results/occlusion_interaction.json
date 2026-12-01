@@ -3,6 +3,11 @@
  "pred": "pred.npz",
  "tta": true,
  "n_test_frames_uncovered": 540,
+ "alignment_checked": {
+  "n_test_frames": 1620,
+  "n_val_frames": 2430,
+  "n_cache_frames": 13770
+ },
  "lowvis_fraction": 0.15925925925925927,
  "per_subject": {
   "F1_kNN": {
