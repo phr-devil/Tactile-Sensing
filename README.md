@@ -101,10 +101,13 @@ minutes for the full pipeline) and unnecessary for evaluation of saved predictio
 ## Data
 
 The **SLP** dataset (*Simultaneously-Collected Multimodal Lying Pose*) is third-party
-material released for **non-commercial research use**. It is **not** included here and
-must be requested from its authors:
+material. Its terms state that downloading or using it means accepting the
+*non-commercial purposes* condition — research, teaching, scientific publication and
+personal experimentation only. It is **not** included here and must be requested from its
+authors:
 
-- code and instructions: <https://github.com/ostadabbas/SLP-Dataset-and-Code>
+- access request: <https://ostadabbas.sites.northeastern.edu/slp-dataset-for-multimodal-in-bed-pose-estimation-3/>
+- code and interface examples: <https://github.com/ostadabbas/SLP-Dataset-and-Code>
 - paper: Liu et al., *Simultaneously-Collected Multimodal Lying Pose Dataset*, TPAMI 2022
   (arXiv:2008.08735); Liu & Ostadabbas, MICCAI 2019
 
@@ -137,9 +140,9 @@ done
 ```
 
 Weights land in `runs/` and are picked up by the evaluation scripts. Budgets live in
-`configs/train.json` (160 epochs, AdamW 1.2e-3, OneCycle, batch 256; JLC 60 epochs,
-Adam 2e-3, batch 128, crop 64). Add `--dry` for a two-epoch smoke test that writes
-nothing; `--split configs/split_dev.json` switches to the internal 60/21/21 split.
+`configs/train.json` (160 epochs, AdamW 1.2e-3, OneCycle, batch 256 — 128 for `e3`; JLC
+60 epochs, Adam 2e-3, batch 128, crop 64). Add `--dry` for a two-epoch smoke test that
+writes nothing; `--split configs/split_dev.json` switches to the internal 60/21/21 split.
 
 Reported training time on one RTX 4080: about 160 s per encoder fit, 45 s per soft-argmax
 fit, 280 s per refinement fit.
@@ -212,8 +215,11 @@ Verified in this repository, on a fresh virtual environment, from the scripts ab
   (13,770 frames), and whose unmasked labels match the evaluation labels exactly.
 - `scripts/evaluate.py` reproduces the frozen main table to the last printed digit
   (0.7832 / 0.7713 / 0.7943, MPJPE 6.933 / 6.990 / 6.817) from the locally archived
-  weights. The same script was rerun on CPU under a clean `venv` and returned the same
-  numbers, so the values do not depend on the evaluation device.
+  weights. The same command was rerun under a clean `venv` on CPU from a copy of the
+  repository that contained nothing but the tracked files: every PCKh value, every
+  per-subject score and every paired interval came back identical, and the MPJPE values
+  agreed to 2e-5 (float32 reduction order, not a pipeline difference). Evaluation takes
+  70 s on the GPU and 140 s on CPU.
 - `scripts/tta_ablation.py` reproduces the mapping discrimination (7.66 vs 22–30) and the
   TTA gains (+0.58 / +1.39 / +0.36 points on test).
 - `scripts/occlusion_analysis.py` reproduces the interaction, +9.51 [+5.78, +13.39] with
@@ -249,10 +255,12 @@ Not verified / not shipped:
   The numbers are a re-estimation under the published protocol, not an independent
   confirmation on new people. `tests/test_split.py` encodes this overlap so it cannot be
   quietly forgotten.
-- **No state of the art.** Same-protocol single-frame baselines report 0.868 (ResNet50),
-  0.843 (HRNet), 0.835 (3DCNN) and 0.906 (ViTPose); this pipeline reaches 0.794, i.e. 4.1
-  to 11.2 points below. PCKh values from other papers use a different normalisation and
-  must not be subtracted from these.
+- **No state of the art.** Under the same SLP protocol, the single-frame column of the
+  pressure-only comparison in Khaertdinov & Ghaleb, *Human Pose Estimation from Ambiguous
+  Pressure Recordings with Spatio-temporal Masked Transformers* (arXiv:2303.05691,
+  Table 3) reports 86.8 (ResNet50), 84.3 (HRNet), 83.5 (3DCNN) and 90.6 (ViTPose) PCKh.
+  This pipeline reaches 79.4, i.e. 4.1 to 11.2 points below. PCKh values from other
+  papers use a different normalisation and must not be subtracted from these.
 - **Small test set.** 12 subjects, per-subject spread of 13.3–13.7 points; the intervals
   are limited by the number of people, not the number of frames.
 - **One sensing substrate.** Pressure arrays only. Floor-pressure datasets are not a
