@@ -6,8 +6,8 @@ training objective versus decoder, and a joint-level analysis of where each read
 fails.
 
 The study is deliberately *not* a state-of-the-art claim. On the published split these
-models reach **79.4 PCKh@0.5** while the strongest single-frame baseline in the
-reference paper reports 86.8. What this repository supports is a different set of
+models reach **79.4 PCKh@0.5**, while single-frame baselines evaluated under the same
+protocol report 83.5 to 90.6. What this repository supports is a different set of
 claims, each with code and numbers behind it:
 
 1. **The decoder has to match the training objective.** With the same backbone, data
