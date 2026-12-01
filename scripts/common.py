@@ -1,6 +1,7 @@
 """Small helpers shared by the command line scripts."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -48,13 +49,24 @@ def rel_to_repo(path):
     return p.replace(os.sep, "/") if rel.startswith("..") else rel.replace(os.sep, "/")
 
 
-def check_pred_alignment(z, idx, data):
+def file_sha256(path):
+    """sha256 of a file's bytes: the identity of a split definition."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_pred_alignment(z, idx, data, split_path=None):
     """Refuse to score a prediction file that does not match the cache and split.
 
     ``scripts/evaluate.py --pred-out`` writes frame-aligned arrays; every consumer
     indexes them with offsets derived from the *cache*, so a file built from a
     different split or a rebuilt cache would silently score the wrong frames (the
-    arrays only have to agree in length). This checks identity, not just shape.
+    arrays only have to agree in length). This checks identity, not just shape:
+    the array lengths, the frame indices, the subject ids of the test frames and
+    -- when the producing script recorded them -- the cache and split digests.
     """
     files = z.files if hasattr(z, "files") else list(z)
     if "idx_test" not in files or "idx_val" not in files:
@@ -73,6 +85,21 @@ def check_pred_alignment(z, idx, data):
     if "subject_test" in files and not np.array_equal(z["subject_test"], data["sid"][te]):
         raise SystemExit("prediction file was built from a different cache (subject ids "
                          "of the test frames differ)")
+    if "cache_sha256" in files and data.get("sha256"):
+        got = str(z["cache_sha256"].item() if hasattr(z["cache_sha256"], "item")
+                  else z["cache_sha256"])
+        if got != data["sha256"]:
+            raise SystemExit("prediction file was built from a different cache "
+                             "(sha256 %s..., this cache is %s...); the frames would "
+                             "still line up by length, so this is refused rather than "
+                             "scored" % (got[:12], data["sha256"][:12]))
+    if split_path and "split_sha256" in files:
+        got = str(z["split_sha256"].item() if hasattr(z["split_sha256"], "item")
+                  else z["split_sha256"])
+        if got != file_sha256(split_path):
+            raise SystemExit("prediction file was built for a different split file "
+                             "(sha256 %s... vs %s...)" % (got[:12],
+                                                           file_sha256(split_path)[:12]))
     for k in files:
         if not (k.endswith("_test_tta") or k.endswith("_test_noTTA")
                 or k.endswith("_val_tta") or k.endswith("_val_noTTA")):
@@ -81,7 +108,9 @@ def check_pred_alignment(z, idx, data):
         if z[k].shape != want:
             raise SystemExit("%s has shape %s, expected %s" % (k, z[k].shape, want))
     return {"n_test_frames": int(len(te)), "n_val_frames": int(len(va)),
-            "n_cache_frames": int(len(data["x"]))}
+            "n_cache_frames": int(len(data["x"])),
+            "cache_sha256": data.get("sha256"),
+            "split_sha256": file_sha256(split_path) if split_path else None}
 
 
 def rel_for(arm):

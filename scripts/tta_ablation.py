@@ -52,7 +52,9 @@ def maps_for(pred_flip, mirror_c):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--split", default=os.path.join(HERE, "configs", "split_dev.json"))
+    ap.add_argument("--split", default=os.path.join(HERE, "configs", "split_official.json"),
+                    help="split to score; use configs/split_dev.json for the internal "
+                         "one (the frozen results/tta_ablation.json is the official split)")
     ap.add_argument("--cache", default=None)
     ap.add_argument("--weights", default=os.path.join(HERE, "runs"))
     ap.add_argument("--out", default=None)

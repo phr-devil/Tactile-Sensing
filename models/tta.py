@@ -1,4 +1,4 @@
-"""Flip test-time augmentation with the *equivariant* mapping.
+"""Flip test-time augmentation with the left/right mapping.
 
 A horizontal mirror of the pressure field flips the image axis, so a prediction
 made on the mirrored field has to be mapped back before it can be averaged with
@@ -7,10 +7,12 @@ the upright one. Two operations are needed, and both are needed together:
 1. mirror the x coordinate about the width axis: ``x -> (W - 1) - x``
 2. relabel the joints with the left/right permutation (:data:`models.encoder.PERM`)
 
-Applying only one of them inflates MPJPE by a factor of 2.5-4.2 on this task
+Applying only one of them inflates MPJPE by a factor of 2.9-3.9 on this task
 (see ``scripts/tta_ablation.py``), which is why the mapping is validated against
-ground truth rather than assumed. Applying both, in either order, recovers the
-upright error level.
+ground truth rather than assumed. Applying both brings the error back to the
+upright level (7.92 vs 7.66 for ``F1``) -- close, but *not* the same, so the
+mirrored view is not an exact second observation of the same estimate. The
+averaging gain is therefore a property of the read-out, not of an identity.
 
 Two identities hold for this decoder and are worth knowing before reading the
 original code of the baseline we compare against:

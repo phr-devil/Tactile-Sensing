@@ -42,7 +42,11 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG = os.path.join(HERE, "configs", "eval.json")
 
 from common import (device, load_encoder, load_soft_argmax, load_local,  # noqa: E402
-                    prepare, resolve, rel_to_repo)
+                    prepare, resolve, rel_to_repo, file_sha256)
+
+
+TIMING_FRAMES = 32      # one call in the batched regime == one streaming sequence
+TIMING_REPEAT = 5       # one number for every regime and every arm
 
 
 def _time(fn, repeat, warmup=2):
@@ -68,7 +72,8 @@ def _per_frame(fn, frames, repeat, batched):
 
     A single timing sample of a sub-millisecond call is not reproducible on a
     shared machine, so the median is reported together with the spread instead
-    of a bare mean.
+    of a bare mean. ``repeat`` is the same for every arm, both regimes and the
+    component decomposition, so the columns are comparable.
     """
     if batched:
         samples = _time(lambda: fn(frames), repeat)
@@ -82,55 +87,65 @@ def _per_frame(fn, frames, repeat, batched):
 
 def measure_timing(xt, te, tr, weights, f1, m2, base_nets, e_lib, b_lib, b_pred,
                    J, V, pn, ctx, pn_f, ctx_f, joints, crop, K, TAU, jk, jtau,
-                   n_frames=32, repeat=3):
+                   n_frames=TIMING_FRAMES, repeat=TIMING_REPEAT):
     """Measure per-frame latency of each arm as it is actually evaluated.
 
-    "End to end" means: frame indices in, coordinates out, with everything the
-    reported numbers use -- both seeds, the six JLC base encoders, and (for the
-    ``tta_on`` column) the mirrored view as well. Cache loading is excluded.
+    "End to end" means: frame indices in, **final fused coordinates out**, with
+    everything the reported numbers use -- both seeds, the six JLC base encoders,
+    and for the ``tta_on`` column the mirrored view *and the fusion step*
+    (mirror + relabel + average). Timing only the two forward passes without the
+    fusion would undercount the TTA column by the arithmetic it adds, so the
+    fused output of the same expression used in ``main`` is what is timed.
+    Cache loading is excluded.
 
     Two regimes are reported because they answer different questions:
 
     ``streaming``  one frame at a time, which is how a bedside monitor would run;
-    ``batched``    the same 32 frames in one call, i.e. throughput per frame.
+    ``batched``    the same ``n_frames`` in one call, i.e. throughput per frame.
 
-    The ``estimated_*`` block keeps the coarser decomposition that was used
-    before (one encoder, one retrieval pass, one local net, no TTA) so the size
-    of the previous undercount stays visible instead of silently disappearing.
+    Both use the same number of repeats, so the columns and the component
+    decomposition are comparable with each other.
     """
     dev = device()
     frames = te[:n_frames]
     l0, l1 = load_local(weights, 0), load_local(weights, 1)
     jl = tuple(joints)
 
-    def m2_pass(xi, flip):
+    def m2_view(xi, flip):
         return decode_centroids(np.mean([centroids(n, xt, xi, flip=flip)
-                                         for n in m2.values()], 0))
+                                        for n in m2.values()], 0))
 
-    def f1_pass(xi, flip):
+    def f1_view(xi, flip):
         q = [joint_embeddings(n, xt, xi, flip=flip) for n in f1.values()]
         return knn_decode(q, e_lib, J[tr], V[tr], k=K, tau=TAU)
 
-    def jlc_pass(xi, flip):
+    def jlc_view(xi, flip):
         field, context = (pn_f, ctx_f) if flip else (pn, ctx)
         q = [joint_embeddings(n, xt, xi, flip=flip) for n in base_nets.values()]
         ctr = knn_decode(q, b_lib, J[tr], V[tr], k=jk, tau=jtau)
         return np.mean([refine(net, field, context, ctr, xi, joints=jl, c=crop)
                         for net in (l0, l1)], 0)
 
-    off = {"M2_argmax": lambda xi: m2_pass(xi, False),
-           "F1_kNN": lambda xi: f1_pass(xi, False),
-           "JLC": lambda xi: jlc_pass(xi, False)}
-    on = {"M2_argmax": lambda xi: (m2_pass(xi, False), m2_pass(xi, True)),
-          "F1_kNN": lambda xi: (f1_pass(xi, False), f1_pass(xi, True)),
-          "JLC": lambda xi: (jlc_pass(xi, False), jlc_pass(xi, True))}
+    views = {"M2_argmax": (m2_view, MIRROR_FEATURE),
+             "F1_kNN": (f1_view, MIRROR_RAW),
+             "JLC": (jlc_view, MIRROR_RAW)}
+
+    def off(name):
+        view, _ = views[name]
+        return lambda xi: view(xi, False)
+
+    def on(name):
+        view, mc = views[name]
+        # the fused output, exactly as reported: 0.5 * (upright + relabel(mirror))
+        return lambda xi: flip_tta(view(xi, False), view(xi, True), mc)
+
     measured = {}
-    for name in off:
+    for name in views:
         measured[name] = {
-            "streaming_tta_off": _per_frame(off[name], frames, repeat, False),
-            "streaming_tta_on": _per_frame(on[name], frames, repeat, False),
-            "batched_tta_off": _per_frame(off[name], frames, repeat, True),
-            "batched_tta_on": _per_frame(on[name], frames, repeat, True),
+            "streaming_tta_off": _per_frame(off(name), frames, repeat, False),
+            "streaming_tta_on": _per_frame(on(name), frames, repeat, False),
+            "batched_tta_off": _per_frame(off(name), frames, repeat, True),
+            "batched_tta_on": _per_frame(on(name), frames, repeat, True),
         }
 
     # coarser decomposition, kept for comparison with the earlier report
@@ -146,9 +161,12 @@ def measure_timing(xt, te, tr, weights, f1, m2, base_nets, e_lib, b_lib, b_pred,
     return {
         "device": dev,
         "n_frames": int(n_frames), "repeat": int(repeat),
+        "warmup": 2,
+        "tta_fusion_included": True,
         "note": "per frame; cache loading excluded; device synchronised; 'streaming' = "
-                "one frame per call, 'batched' = all frames in one call; values are "
-                "median[min,max] over the repeats",
+                "one frame per call, 'batched' = all frames in one call; the tta_on "
+                "column times the fused output (both views, mirror + relabel + average); "
+                "median[min,max] over the same number of repeats everywhere",
         "measured_ms_per_frame": measured,
         "components_ms_per_frame": {"encoder_one_seed": enc_d,
                                     "encoder_plus_retrieval_one_seed": ret_d,
@@ -202,6 +220,8 @@ def main():
 
     res = {"config": {"split": rel_to_repo(split_path), "weights": rel_to_repo(weights),
                       "cache": os.path.basename(cache),
+                      "cache_sha256": data["sha256"],
+                      "split_sha256": file_sha256(split_path),
                       "tta": not a.no_tta},
            "selected": {"val": sel_v_key, "test": sel_t_key},
            "counts": describe(data, idx),
@@ -370,7 +390,8 @@ def main():
                for k in ("val_noTTA", "test_noTTA", "val_tta", "test_tta")},
             idx_val=va, idx_test=te, subject_val=sid[va], subject_test=sid[te],
             n_frames=len(data["x"]), split=os.path.basename(split_path),
-            cache=os.path.basename(cache), tta=not a.no_tta)
+            cache=os.path.basename(cache), tta=not a.no_tta,
+            cache_sha256=data["sha256"], split_sha256=file_sha256(split_path))
 
 
     print("\n== main table (uncovered, TTA %s) ==" % ("off" if a.no_tta else "on"))

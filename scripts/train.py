@@ -67,6 +67,28 @@ def prepare(split_path, cache_path):
     return data, idx, as_tensor(xn), stats
 
 
+# --------------------------------------------------------- gradient accounting
+def _param_snapshot(*mods):
+    """Copy of every parameter, so a fit can report what it actually changed.
+
+    A checkpoint existing is not evidence that the optimiser ran: a fit with an
+    empty data loader writes the initial weights and would look identical. The
+    metadata therefore records how many steps were taken and how many tensors
+    moved, which is what the smoke tests assert.
+    """
+    return {(i, k): v.detach().clone() for i, m in enumerate(mods)
+            for k, v in m.named_parameters()}
+
+
+def _params_changed(snap, *mods):
+    return sum(1 for i, m in enumerate(mods) for k, v in m.named_parameters()
+               if not torch.equal(snap[(i, k)], v.detach()))
+
+
+def _total_params(*mods):
+    return sum(p.numel() for m in mods for p in m.parameters())
+
+
 # ------------------------------------------------------------------- encoders
 def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
                   split_name="split_official.json"):
@@ -79,6 +101,7 @@ def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
     batch = int(a["batch"])
     net = Encoder(d=128, dj=64, multi=True, hr=False, rel=rel).to(dev)
     npar = sum(p.numel() for p in net.parameters())
+    init = _param_snapshot(net)
     print("arm=%s seed=%d rel=%s batch=%d train=%d val=%d test=%d params=%d dev=%s"
           % (arm, seed, rel, batch, len(tr), len(va), len(te), npar, dev), flush=True)
 
@@ -161,7 +184,9 @@ def train_encoder(arm, seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
     meta = {"arm": arm, "seed": seed, "epochs": epochs, "batch": batch, "params": npar,
             "rel": rel, "aug": a["aug"], "wall_s": round(time.time() - t0, 1),
             "split": split_name, "inference": "eval",
-            "selection": "last_epoch"}
+            "selection": "last_epoch",
+            "grad_steps": it, "params_changed": _params_changed(init, net),
+            "params_total": _total_params(net), "last_epoch_loss": round(tot / max(nb, 1), 4)}
     with open(os.path.join(out, "meta_%s_s%d.json" % (arm, seed)), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
     print("DONE %s s%d wall %.0fs" % (arm, seed, meta["wall_s"]), flush=True)
@@ -181,6 +206,7 @@ def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
     head_e = nn.Linear(64, 2).to(dev)
     head_z = nn.Linear(128, NJ * 2).to(dev)
     npar = sum(p.numel() for p in net.parameters())
+    init = _param_snapshot(net, head_e, head_z)
     print("arm=m2 seed=%d train=%d params=%d dev=%s" % (seed, len(tr), npar, dev), flush=True)
 
     jp = torch.from_numpy(data["J"] / 2.0).float()
@@ -237,7 +263,10 @@ def train_soft_argmax(seed, cfg, data, idx, xt, epochs, dry=False, out="runs",
     meta = {"arm": "m2", "seed": seed, "epochs": epochs, "batch": batch, "params": npar,
             "loss": "soft_argmax + 0.5*linear_e + 0.25*linear_z", "split": split_name,
             "wall_s": round(time.time() - t0, 1), "inference": "eval",
-            "selection": "last_epoch"}
+            "selection": "last_epoch",
+            "grad_steps": it, "params_changed": _params_changed(init, net, head_e, head_z),
+            "params_total": _total_params(net, head_e, head_z),
+            "last_epoch_loss": round(tot / max(nb, 1), 4)}
     with open(os.path.join(out, "meta_m2_s%d.json" % seed), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
     print("DONE m2 s%d wall %.0fs" % (seed, meta["wall_s"]), flush=True)
@@ -314,6 +343,7 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs",
 
     net = LocalNet(nch=4).to(dev)
     npar = sum(p.numel() for p in net.parameters())
+    init = _param_snapshot(net)
     print("jlc seed=%d params=%d samples=%d (frames %d x joints %d)"
           % (seed, npar, len(frame_of), len(tr), len(joints)), flush=True)
     opt = torch.optim.Adam(net.parameters(), lr=a["lr"], weight_decay=a["weight_decay"])
@@ -400,7 +430,9 @@ def train_jlc(seed, cfg, data, idx, epochs, dry=False, out="runs",
             "split": split_name,
             "val_mpjpe": round(best[0], 4), "base_val_mpjpe": round(val_mpjpe(bv), 4),
             "wall_s": round(time.time() - t0, 1), "inference": "eval",
-            "selection": "best val MPJPE every 5 epochs"}
+            "selection": "best val MPJPE every 5 epochs",
+            "grad_steps": it, "params_changed": _params_changed(init, net),
+            "params_total": _total_params(net)}
     with open(os.path.join(out, "meta_jlc_s%d.json" % seed), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=1)
     print("DONE jlc s%d val %.3f -> %.3f wall %.0fs"

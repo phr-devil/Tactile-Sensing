@@ -109,14 +109,27 @@ def main():
         hits["%s|argmax" % e] = hit
 
     # Floor: the same metric applied to a constant prediction, the per-joint mean
-    # training pose. Nothing below this line is a usable measurement of pose.
+    # training pose. It is a point estimate like every cell, so it gets the same
+    # subject-level interval: "below the floor" is only a statement if the paired
+    # per-subject difference excludes zero.
     const = np.repeat(Jf[tr].mean(0)[None], len(te), 0)
-    floor_pck, floor_mpjpe, _ = stats(const, te, sel_t)
+    floor_pck, floor_mpjpe, floor_hit = stats(const, te, sel_t)
 
     subs = np.unique(sid[te][sel_t])
     mask = sel_t
     per_s = {c: {int(s): float(h[(sid[te][mask] == s)].mean())
                  for s in subs if (sid[te][mask] == s).any()} for c, h in hits.items()}
+    per_floor = {int(s): float(floor_hit[(sid[te][mask] == s)].mean())
+                 for s in subs if (sid[te][mask] == s).any()}
+
+    below = {}
+    for c in ("r1n|argmax", "m2|argmax"):
+        keys_c = sorted(set(per_s[c]) & set(per_floor))
+        dif_c = np.array([per_s[c][s] - per_floor[s] for s in keys_c])
+        m, ci_c = bootstrap_ci(dif_c, 10000, 44)
+        below[c] = {"delta_vs_floor_pp": round(float(m) * 100, 2),
+                    "ci95_pp": [round(float(v) * 100, 2) for v in ci_c],
+                    "n_below": int((dif_c < 0).sum()), "n": int(len(dif_c))}
 
     keys = sorted(set(per_s["r1n|kNN"]) & set(per_s["m2|kNN"]))
     dif = np.array([(per_s["r1n|kNN"][s] - per_s["r1n|argmax"][s])
@@ -137,7 +150,11 @@ def main():
            "constant_pose_floor": {"pck": round(floor_pck, 4),
                                    "mpjpe": round(floor_mpjpe, 4),
                                    "definition": "per-joint mean training pose, same "
-                                                 "metric and split; no model involved"},
+                                                 "metric and split; no model involved",
+                                   "n_subjects": int(len(per_floor)),
+                                   "per_subject": {str(s): round(v, 4)
+                                                   for s, v in sorted(per_floor.items())},
+                                   "below_floor": below},
            "interaction": {"I_pp": round(mean * 100, 2),
                            "ci95_pp": [round(c * 100, 2) for c in ci],
                            "n_positive": int((dif > 0).sum()), "n": int(len(dif)),
@@ -158,6 +175,10 @@ def main():
         print("  %-12s PCKh %.4f  MPJPE %.3f" % (k, v["pck"], v["mpjpe"]))
     print("  %-12s PCKh %.4f  MPJPE %.3f  (constant-pose floor)"
           % ("floor", floor_pck, floor_mpjpe))
+    for c, v in below.items():
+        print("  %-12s vs floor: %+.2f pp  CI[%+.2f, %+.2f]  %d/%d subjects below"
+              % (c, v["delta_vs_floor_pp"], v["ci95_pp"][0], v["ci95_pp"][1],
+                 v["n_below"], v["n"]))
     print("  interaction I = %+.2f pp  CI[%+.2f, %+.2f]  %d/%d"
           % (res["interaction"]["I_pp"], res["interaction"]["ci95_pp"][0],
              res["interaction"]["ci95_pp"][1], res["interaction"]["n_positive"],

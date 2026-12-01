@@ -6,7 +6,9 @@
  "alignment_checked": {
   "n_test_frames": 1620,
   "n_val_frames": 2430,
-  "n_cache_frames": 13770
+  "n_cache_frames": 13770,
+  "cache_sha256": "83222d4c40ba2bfd01fd6e3cb80ed4cca30cf878079e692d0461fec595bd2877",
+  "split_sha256": "f9e2232322c3f9826e103d7f2de0d545f3bf25abb2dda781fbcea6c8fd74c7fe"
  },
  "lowvis_fraction": 0.15925925925925927,
  "per_subject": {
@@ -358,6 +360,62 @@
     7.4
    ],
    "n_subjects": 11
+  }
+ },
+ "stratum_paired": {
+  "M2_argmax-JLC@visible": {
+   "delta_pp": -3.89,
+   "ci95_pp": [
+    -4.95,
+    -2.89
+   ],
+   "n_positive": 0,
+   "n": 12
+  },
+  "M2_argmax-JLC@lowvis": {
+   "delta_pp": 5.62,
+   "ci95_pp": [
+    2.36,
+    9.1
+   ],
+   "n_positive": 9,
+   "n": 12
+  },
+  "M2_argmax-F1_kNN@visible": {
+   "delta_pp": -3.07,
+   "ci95_pp": [
+    -4.31,
+    -1.97
+   ],
+   "n_positive": 1,
+   "n": 12
+  },
+  "M2_argmax-F1_kNN@lowvis": {
+   "delta_pp": 8.91,
+   "ci95_pp": [
+    6.0,
+    11.96
+   ],
+   "n_positive": 11,
+   "n": 12
+  },
+  "JLC-F1_kNN@visible": {
+   "delta_pp": 0.82,
+   "ci95_pp": [
+    0.39,
+    1.29
+   ],
+   "n_positive": 11,
+   "n": 12
+  },
+  "JLC-F1_kNN@lowvis": {
+   "delta_pp": 3.29,
+   "ci95_pp": [
+    0.25,
+    6.44
+   ],
+   "n_positive": 8,
+   "n": 12
   }
  }
 }

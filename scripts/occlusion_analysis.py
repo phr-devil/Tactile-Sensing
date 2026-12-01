@@ -32,7 +32,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models.encoder import NJ                                        # noqa: E402
 from models.metrics import pck_hits, bootstrap_ci, interaction      # noqa: E402
 from common import prepare, check_pred_alignment, resolve           # noqa: E402
-
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAIRS = (("M2_argmax", "JLC"), ("M2_argmax", "F1_kNN"), ("JLC", "F1_kNN"))
 
@@ -48,8 +47,9 @@ def main():
     a = ap.parse_args()
 
     data, idx, _ = prepare(resolve(a.split), a.cache)
+    split_path = resolve(a.split)
     z = np.load(resolve(a.pred))
-    checked = check_pred_alignment(z, idx, data)
+    checked = check_pred_alignment(z, idx, data, split_path)
     te = idx["test"]
     # same condition as the main table: uncovered only
     keep = data["cov"][te] == 0
@@ -91,6 +91,23 @@ def main():
             n_boot=a.n_boot, seed=44)
 
     subs = np.unique(sid)
+    # Per-stratum paired differences. The interaction above says "arm A loses less
+    # where joints are invisible"; it does not by itself support the stronger
+    # sentence "the ranking of the arms flips". That needs an interval on the
+    # difference *within* each stratum, which is what this block adds.
+    for x, y in PAIRS:
+        for stratum, field in (("visible", "visible_pck"), ("lowvis", "lowvis_pck")):
+            keys = sorted(set(per_subject[x]) & set(per_subject[y]))
+            dif = np.array([per_subject[x][s][field] - per_subject[y][s][field]
+                            for s in keys])
+            if len(dif) < 3:
+                continue
+            mean, ci = bootstrap_ci(dif, a.n_boot, 44)
+            res.setdefault("stratum_paired", {})["%s-%s@%s" % (x, y, stratum)] = {
+                "delta_pp": round(float(mean) * 100, 2),
+                "ci95_pp": [round(float(v) * 100, 2) for v in ci],
+                "n_positive": int((dif > 0).sum()), "n": int(len(dif))}
+
     for c in range(NJ):
         vals = []
         for s in subs:

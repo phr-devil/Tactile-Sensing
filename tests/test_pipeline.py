@@ -13,6 +13,14 @@ These pin the defects that only appear on paths a full run takes:
 
 Everything here runs on a random 6-subject cache in ``tmp_path`` in a few
 seconds on CPU.
+
+The cache carries ``N_FRM = 128`` frames per (subject, cover) on purpose: the
+training index is restricted to the uncovered condition, so four training
+subjects give 512 frames, which is the smallest round number that lets the real
+arm batch (256) run *twice*. With 24 frames the loader was empty, the optimiser
+never stepped, and a fit that trained nothing still wrote a checkpoint and a
+metadata file -- which is the defect the gradient-step assertions below exist to
+catch.
 """
 import json
 import os
@@ -28,11 +36,11 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from models.data import (load_cache, load_split, split_indices,  # noqa: E402
-                         feature_image, normalise, as_tensor)
+                         feature_image, normalise, as_tensor, cache_fingerprint)
 from models.encoder import Encoder, RAW_H, RAW_W, NJ            # noqa: E402
 from common import resolve, check_pred_alignment                # noqa: E402
 
-N_SUB, N_FRM = 6, 24
+N_SUB, N_FRM = 6, 128
 SPLIT = {"train": [1, 2, 3, 4], "val": [5], "test": [6]}
 
 
@@ -88,6 +96,36 @@ def test_training_writes_metadata_with_the_split_name(synth, arm):
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["split"] == "split_synth.json"
     assert meta["params"] > 300000
+
+
+@pytest.mark.parametrize("arm", ["f1", "m2"])
+def test_training_takes_gradient_steps_and_moves_the_weights(synth, arm):
+    """A checkpoint is not evidence that the optimiser ran.
+
+    A fit whose loader yields no batch writes the initial weights and looks
+    exactly like a real one. The metadata therefore records the step count and
+    the number of tensors that actually moved, and this pins both.
+    """
+    out = synth["dir"] / ("grad_" + arm)
+    r = run([os.path.join(ROOT, "scripts", "train.py"), "--arm", arm, "--seed", "0",
+             "--epochs", "1", "--cache", synth["cache"], "--split", synth["split"],
+             "--out", str(out)])
+    assert r.returncode == 0, r.stderr[-2000:]
+    meta = json.loads((out / ("meta_%s_s0.json" % arm)).read_text(encoding="utf-8"))
+    assert meta["grad_steps"] >= 1, meta
+    assert meta["params_changed"] > 0, "no parameter moved during training"
+    assert meta["params_changed"] <= meta["params_total"]
+    assert np.isfinite(meta.get("last_epoch_loss", np.nan))
+
+    # and the saved tensors are not the ones the module was built with
+    ck = torch.load(str(out / ("enc_%s_s0.pt" % arm if arm == "f1" else
+                               "mse2_m2_s0.pt")), map_location="cpu")
+    enc = ck["enc"] if arm == "m2" else ck
+    torch.manual_seed(0)                       # the seed train_encoder starts from
+    fresh = Encoder(d=128, dj=64, multi=True, hr=False, rel=False).state_dict()
+    diff = max(float((enc[k] - fresh[k]).abs().max()) for k in fresh
+               if enc[k].shape == fresh[k].shape and enc[k].is_floating_point())
+    assert diff > 1e-6, "the checkpoint equals its initialisation"
 
 
 @pytest.mark.parametrize("arm", ["f1", "m2"])
@@ -153,6 +191,66 @@ def test_alignment_rejects_a_wrong_prediction_shape(synth):
     z = fake_preds(synth)
     z["F1_kNN_test_tta"] = np.zeros((7, NJ, 2), np.float32)
     with pytest.raises(SystemExit, match="shape"):
+        check_pred_alignment(z, synth["idx"], synth["data"])
+
+
+def test_jlc_fit_updates_the_local_net(synth):
+    """The refinement arm must be trainable, not only dry-runnable.
+
+    Before the numpy/torch fix its first validation raised ``TypeError``, and a
+    dry run stopped two batches in, so nothing downstream of validation was ever
+    exercised. One epoch on the synthetic cache now completes and records that
+    the local net moved.
+    """
+    from train import train_jlc
+
+    out = synth["dir"] / "fit_jlc"
+    out.mkdir(exist_ok=True)
+    for arm in ("f1", "d2", "e3"):
+        for s in (0, 1):
+            torch.save(Encoder(rel=(arm != "f1")).state_dict(),
+                       str(out / ("enc_%s_s%d.pt" % (arm, s))))
+    with open(os.path.join(ROOT, "configs", "train.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    meta = train_jlc(0, cfg, synth["data"], synth["idx"], epochs=1, dry=False,
+                     out=str(out), split_name="split_synth.json")
+    assert meta is not None
+    assert (out / "jlc_s0.pt").exists()
+    assert meta["grad_steps"] >= 1
+    assert meta["params_changed"] > 0
+    assert meta["val_mpjpe"] < 1e6
+
+
+# --------------------------------------------------------- data identity ----
+def test_cache_reports_a_digest_and_a_frame_order(synth):
+    data = synth["data"]
+    assert len(data["sha256"]) == 64
+    assert data["frm"].shape == data["sid"].shape
+    assert int(data["frm"].max()) == N_FRM - 1
+
+
+def test_a_permuted_cache_is_refused(tmp_path, synth):
+    """Same rows, different order: the frame indices no longer mean anything."""
+    z = np.load(synth["cache"])
+    perm = np.arange(len(z["sid"]))[::-1]
+    np.savez_compressed(tmp_path / "perm.npz", **{k: z[k][perm] for k in z.files})
+    with pytest.raises(ValueError, match="not ordered"):
+        load_cache(str(tmp_path / "perm.npz"))
+
+
+def test_the_digest_follows_the_content_not_the_path(tmp_path, synth):
+    z = np.load(synth["cache"])
+    np.savez_compressed(tmp_path / "copy.npz", **{k: z[k] for k in z.files})
+    assert cache_fingerprint(str(tmp_path / "copy.npz")) == synth["data"]["sha256"]
+    z2 = {k: z[k] for k in z.files}
+    z2["V"] = np.zeros_like(z2["V"])
+    np.savez_compressed(tmp_path / "other.npz", **z2)
+    assert cache_fingerprint(str(tmp_path / "other.npz")) != synth["data"]["sha256"]
+
+
+def test_alignment_rejects_a_foreign_cache_digest(synth):
+    z = fake_preds(synth, cache_sha256="0" * 64)
+    with pytest.raises(SystemExit, match="different cache"):
         check_pred_alignment(z, synth["idx"], synth["data"])
 
 

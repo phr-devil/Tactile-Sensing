@@ -16,10 +16,13 @@ Produces, for every subject and every cover condition:
     frm  (N,)        uint8      frame index inside the sequence
     site (N,)        uint8      0 = danaLab, 1 = simLab
 
-Two coordinate arrays are kept on purpose. Training masks every loss by ``V``,
-so zeroing the invisible joints there is harmless; evaluation must not do it,
-because the PCKh protocol scores all 14 joints, including those the annotators
-flagged as occluded or out of frame.
+Two coordinate arrays are kept on purpose. Training uses ``J`` and evaluation
+uses ``J_full``: the PCKh protocol scores all 14 joints, including those the
+annotators flagged as occluded or out of frame, so the zeroing that ``J`` does
+for invisible joints must not reach the metric. (``J`` zeroing is also not
+"harmless at training time": the ranking loss measures distance over all 14
+joints, and ``V`` only selects which frame pairs enter a term. See README,
+"Numerical notes".)
 
 Only sites that contain pressure arrays are included, which is why the cache has
 102 subjects and 13,770 frames (102 x 3 covers x 45 frames).
@@ -34,9 +37,14 @@ import argparse
 import io
 import json
 import os
+import sys
 
 import numpy as np
 import scipy.io as sio
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.data import cache_fingerprint, check_cache_order        # noqa: E402
 
 R, C = 192, 84
 COVERS = ("uncover", "cover1", "cover2")
@@ -146,7 +154,9 @@ def main():
                V=np.concatenate(V),
                sid=np.concatenate(S), cov=np.concatenate(Cv), frm=np.concatenate(F),
                site=np.concatenate(St))
-    np.savez_compressed(os.path.join(a.out, "slp_cache.npz"), **out)
+    order = check_cache_order(out["sid"], out["cov"], out["frm"])
+    path = os.path.join(a.out, "slp_cache.npz")
+    np.savez_compressed(path, **out)
 
     meta = {
         "n": int(len(out["P"])),
@@ -159,6 +169,11 @@ def main():
         "vis_frac": float(out["V"].mean()),
         "joint_range_col": [float(np.nanmin(out["J"][..., 0])), float(np.nanmax(out["J"][..., 0]))],
         "joint_range_row": [float(np.nanmin(out["J"][..., 1])), float(np.nanmax(out["J"][..., 1]))],
+        # identity of the file that was just written: every evaluation script
+        # records the same digest, so "these numbers came from this cache" is a
+        # comparison rather than a claim
+        "order": order,
+        "sha256": cache_fingerprint(path),
     }
     with io.open(os.path.join(a.out, "cache_meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)

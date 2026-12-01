@@ -6,6 +6,7 @@ this module only knows how to read that cache.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 
@@ -15,6 +16,65 @@ import torch
 from .encoder import RAW_H, RAW_W, POOL_H, POOL_W, NJ
 
 CACHE_KEYS = ("P", "J", "J_full", "V", "sid", "cov", "frm", "site")
+
+
+def cache_fingerprint(path):
+    """sha256 over the stored arrays: the identity of the data, not of its path.
+
+    Two caches built from the same release on different machines must produce the
+    same digest, and a cache rebuilt with a different frame order must not. Every
+    script writes this digest next to its numbers and every consumer of a
+    prediction file compares it, so "the numbers came from this cache" is a
+    checkable statement instead of a comment.
+    """
+    z = np.load(path)
+    missing = [k for k in CACHE_KEYS if k not in z.files]
+    if missing:
+        raise KeyError("%s is missing keys %s; rebuild it with scripts/prepare_data.py"
+                       % (path, missing))
+    h = hashlib.sha256()
+    for k in CACHE_KEYS:
+        a = np.ascontiguousarray(z[k])
+        h.update(("%s|%s|%s;" % (k, a.dtype.str, a.shape)).encode("ascii"))
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def check_cache_order(sid, cov, frm):
+    """Raise unless rows are sorted by (subject, cover, frame) and unique.
+
+    The split is defined over frame *indices*, so the order is part of the data
+    identity: a cache with the same rows in another order would silently score
+    different frames against each other. ``scripts/prepare_data.py`` sorts
+    explicitly; this is the guard that the stored file matches.
+    """
+    sid = np.asarray(sid)
+    cov = np.asarray(cov)
+    frm = np.asarray(frm)
+    n = len(sid)
+    if not (len(cov) == len(frm) == n):
+        raise ValueError("cache columns have different lengths: sid %d, cov %d, frm %d"
+                         % (n, len(cov), len(frm)))
+    if n == 0:
+        return {"n_frames": 0, "n_subjects": 0, "n_groups": 0}
+    # lexsort on the triple: exact, and independent of the width of any field
+    order = np.lexsort((frm, cov, sid))
+    if not np.array_equal(order, np.arange(n)):
+        bad = int(np.flatnonzero(order != np.arange(n))[0])
+        raise ValueError(
+            "cache is not ordered by (subject, cover, frame): row %d is "
+            "(subject %d, cover %d, frame %d), which does not belong there. Frame "
+            "indices are part of the split, so this file cannot be scored; rebuild "
+            "it with scripts/prepare_data.py."
+            % (bad, sid[bad], cov[bad], frm[bad]))
+    same = (sid[1:] == sid[:-1]) & (cov[1:] == cov[:-1]) & (frm[1:] == frm[:-1])
+    if same.any():
+        dup = int(np.flatnonzero(same)[0])
+        raise ValueError("cache has a duplicate row at %d: (subject %d, cover %d, "
+                         "frame %d)" % (dup, sid[dup], cov[dup], frm[dup]))
+    return {"n_frames": int(n),
+            "n_subjects": int(len(np.unique(sid))),
+            "n_groups": int(len(np.unique(np.stack([sid, cov], 1), axis=0)))}
 
 
 def load_cache(path):
@@ -29,17 +89,24 @@ def load_cache(path):
         V    (N, 14) bool          per-joint visibility flag
         sid  (N,) int32            subject id
         cov  (N,) int32            0 = uncovered, 1 = cover1, 2 = cover2
+        frm  (N,) int32            frame index inside its (subject, cover) group
+        sha256                     digest of the stored arrays, see cache_fingerprint
 
-    ``J`` is the training target (every loss is masked by ``V``, so the zeroed
-    entries never contribute). ``J_full`` is the evaluation target: the PCKh
-    protocol scores all 14 joints, including those flagged as occluded or
-    outside the pressure array.
+    ``J`` is the training target. Invisible joints are stored at the origin and
+    the ranking loss measures distance over **all** 14 joints: ``V`` selects
+    which *pairs of frames* enter each loss term, not which coordinates
+    contribute. ``J_full`` is the evaluation target, because the PCKh protocol
+    scores all 14 joints.
     """
     z = np.load(path)
     missing = [k for k in CACHE_KEYS if k not in z.files]
     if missing:
         raise KeyError("%s is missing keys %s; rebuild it with scripts/prepare_data.py"
                        % (path, missing))
+    sid = z["sid"].astype(np.int32)
+    cov = z["cov"].astype(np.int32)
+    frm = z["frm"].astype(np.int32)
+    check_cache_order(sid, cov, frm)
     raw = z["P"].astype(np.float32)
     if raw.shape[1:] != (RAW_H, RAW_W):
         raise ValueError("unexpected pressure shape %s, expected (%d, %d)"
@@ -51,8 +118,10 @@ def load_cache(path):
         "J": z["J"].astype(np.float32),
         "J_full": z["J_full"].astype(np.float32),
         "V": z["V"].astype(bool),
-        "sid": z["sid"].astype(np.int32),
-        "cov": z["cov"].astype(np.int32),
+        "sid": sid,
+        "cov": cov,
+        "frm": frm,
+        "sha256": cache_fingerprint(path),
     }
 
 
@@ -144,4 +213,4 @@ def default_cache(root=None):
 
 __all__ = ["load_cache", "feature_image", "normalise", "as_tensor", "load_split",
            "split_indices", "subject_frames", "describe", "default_cache",
-           "POOL_H", "POOL_W", "NJ"]
+           "cache_fingerprint", "check_cache_order", "POOL_H", "POOL_W", "NJ"]
